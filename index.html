@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Task Queue City</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header>
+    <h1>Task Queue City</h1>
+    <div class="stack"><b id="stack-name"></b><span id="stack-phase"></span></div>
+    <div class="transport">
+      <button id="play">Pause</button>
+      <button data-speed="0.5">0.5x</button>
+      <button data-speed="1" class="on">1x</button>
+      <button data-speed="2">2x</button>
+      <button data-speed="4">4x</button>
+      <button id="reset">Restart scenario</button>
+    </div>
+    <div id="stats"></div>
+  </header>
+
+  <aside id="left">
+    <section>
+      <h2>Scenarios</h2>
+      <div id="scenarios"></div>
+      <div id="watch" class="card"></div>
+    </section>
+    <section>
+      <h2>Knobs</h2>
+      <div id="controls"></div>
+    </section>
+  </aside>
+
+  <main id="view">
+    <div id="legend">
+      <span style="--c:#cbd5e1">ready</span>
+      <span style="--c:#f5b942">unacked</span>
+      <span style="--c:#a78bfa">in consumer buffer</span>
+      <span style="--c:#4ade80">processing</span>
+      <span style="--c:#e879f9">processed again</span>
+      <span class="hollow">transient (hollow)</span>
+      <span class="ring">redelivered (ring)</span>
+      <span class="faded">not yet on disk (faded)</span>
+      <span class="sep">frames:</span>
+      <span style="--c:#4ea1ff">publish</span>
+      <span style="--c:#f5b942">deliver</span>
+      <span style="--c:#4ade80">ack</span>
+      <span style="--c:#ff8a3d">reject</span>
+      <span style="--c:#2dd4bf">confirm</span>
+      <span style="--c:#64748b">heartbeat</span>
+      <span style="--c:#ef4444">close</span>
+    </div>
+  </main>
+
+  <aside id="right">
+    <section>
+      <h2>Inspector</h2>
+      <div id="inspector"></div>
+    </section>
+    <section class="grow">
+      <h2>Events</h2>
+      <div id="log"></div>
+    </section>
+  </aside>
+
+  <footer>
+    <div><canvas id="chart-depth"></canvas></div>
+    <div><canvas id="chart-rate"></canvas></div>
+  </footer>
+
+  <script type="module" src="src/main.js"></script>
+</body>
+</html>

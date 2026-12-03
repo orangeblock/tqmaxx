@@ -1,0 +1,269 @@
+// Panels around the canvas: scenarios, knobs, inspector, event log, charts, headline.
+// Everything stack-specific comes from the stack preset.
+
+import { REFS } from './refs.js';
+
+const $ = (sel) => document.querySelector(sel);
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+
+function refLinks(ids) {
+  if (!ids?.length) return '';
+  const items = ids.map((id) => {
+    const r = REFS[id];
+    if (!r) return `<li class="bad">missing ref ${esc(id)}</li>`;
+    if (r.assumption) return `<li class="assumption" title="Not stated in the docs; see docs/semantics.md">${esc(r.title)}</li>`;
+    return `<li><a href="${r.url}" target="_blank" rel="noopener">${esc(r.title)}</a></li>`;
+  });
+  return `<details class="refs"><summary>Sources (${ids.length})</summary><ul>${items.join('')}</ul></details>`;
+}
+
+export class UI {
+  constructor(app) {
+    this.app = app;
+    this.selection = null;
+    this.bindTopBar();
+  }
+
+  get sim() {
+    return this.app.sim;
+  }
+
+  get stack() {
+    return this.app.stack;
+  }
+
+  bindTopBar() {
+    $('#play').onclick = () => this.app.togglePause();
+    $('#reset').onclick = () => this.app.loadScenario(this.app.scenario);
+    document.querySelectorAll('[data-speed]').forEach((b) => {
+      b.onclick = () => {
+        this.app.speed = Number(b.dataset.speed);
+        document.querySelectorAll('[data-speed]').forEach((x) => x.classList.toggle('on', x === b));
+      };
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.code === 'Space' && e.target === document.body) { e.preventDefault(); this.app.togglePause(); }
+    });
+  }
+
+  stackLoaded() {
+    const st = this.stack;
+    $('#stack-name').textContent = st.name;
+    $('#stack-phase').textContent = st.phase;
+    const el = $('#scenarios');
+    el.innerHTML = '';
+    for (const sc of st.scenarios) {
+      const b = document.createElement('button');
+      b.className = 'scenario';
+      b.textContent = sc.name;
+      b.dataset.id = sc.id;
+      b.onclick = () => this.app.loadScenario(sc);
+      el.appendChild(b);
+    }
+    this.buildKnobs();
+  }
+
+  scenarioLoaded(sc) {
+    document.querySelectorAll('.scenario').forEach((b) => b.classList.toggle('on', b.dataset.id === sc.id));
+    $('#watch').innerHTML = `<h3>${esc(sc.name)}</h3><p>${esc(sc.watch)}</p>${refLinks(sc.refs)}`;
+    $('#log').innerHTML = '';
+    this.syncKnobs();
+    this.select(null);
+  }
+
+  buildKnobs() {
+    const root = $('#controls');
+    root.innerHTML = '';
+    this.inputs = [];
+    for (const k of this.stack.knobs) {
+      if (k.group) {
+        root.insertAdjacentHTML('beforeend', `<h4>${k.group}</h4>`);
+        continue;
+      }
+      const row = document.createElement('label');
+      row.className = 'ctl';
+      const r = k.ref && REFS[k.ref];
+      const ref = r?.url ? ` <a class="ref" href="${r.url}" target="_blank" rel="noopener" title="${esc(r.title)}">docs</a>` : '';
+      let input;
+      if (k.options) {
+        input = document.createElement('select');
+        input.innerHTML = k.options.map(([v, t]) => `<option value="${v}">${t}</option>`).join('');
+        input.onchange = () => this.setKnob(k, input.value);
+        row.innerHTML = `<span><span>${k.label}${ref}</span></span>`;
+      } else if (k.bool) {
+        input = document.createElement('input');
+        input.type = 'checkbox';
+        input.onchange = () => this.setKnob(k, input.checked);
+        row.classList.add('bool');
+        row.innerHTML = `<span><span>${k.label}${ref}</span></span>`;
+      } else {
+        input = document.createElement('input');
+        Object.assign(input, { type: 'range', min: k.min, max: k.max, step: k.step });
+        input.oninput = () => this.setKnob(k, Number(input.value));
+        row.innerHTML = `<span><span>${k.label}${ref}</span><output></output></span>`;
+      }
+      row.appendChild(input);
+      root.appendChild(row);
+      this.inputs.push({ k, input, out: row.querySelector('output') });
+    }
+    for (const [label, fn] of this.stack.globalActions || []) {
+      const b = document.createElement('button');
+      b.textContent = label;
+      b.onclick = () => fn(this.sim);
+      root.appendChild(b);
+    }
+  }
+
+  setKnob(k, v) {
+    if (k.set) k.set(this.sim, v);
+    else this.sim.cfg[k.key] = v;
+    this.syncKnobs();
+  }
+
+  syncKnobs() {
+    for (const { k, input, out } of this.inputs) {
+      const v = k.get ? k.get(this.sim) : this.sim.cfg[k.key];
+      if (document.activeElement !== input) {
+        if (k.bool) input.checked = v;
+        else input.value = v;
+      }
+      if (out) out.textContent = k.pct ? `${Math.round(v * 100)}%` : v;
+    }
+  }
+
+  // ---------- inspector ----------
+
+  findComponent(ref) {
+    const sim = this.sim;
+    return [sim.broker, sim.downstream, ...sim.publishers, ...sim.consumers].find((c) => c.id === ref.id);
+  }
+
+  select(ref) {
+    this.selection = ref;
+    const el = $('#inspector');
+    if (!ref) {
+      el.innerHTML = '<p class="muted">Click a component or any message to inspect it.</p>';
+      return;
+    }
+    if (ref.kind === 'job') {
+      el.innerHTML = `<h3>Message #${ref.job.id}</h3><div class="live"></div>`;
+      this.refreshInspector();
+      return;
+    }
+    const comp = this.findComponent(ref);
+    if (!comp) return this.select(null);
+    const info = this.stack.inspect[comp.kind](comp, this.sim);
+    el.innerHTML = `<h3>${esc(info.title)}</h3><p class="explain">${esc(info.explain)}</p>${refLinks(info.refs)}
+      <div class="actions"></div><div class="knobs"></div><div class="live"></div>`;
+    const act = el.querySelector('.actions');
+    for (const [label, fn] of info.actions || []) {
+      const b = document.createElement('button');
+      b.textContent = label;
+      b.onclick = () => { fn(); this.select(ref); };
+      act.appendChild(b);
+    }
+    for (const [label, key, min, max, step, fmt] of info.knobs || []) {
+      const row = document.createElement('label');
+      row.className = 'ctl';
+      row.innerHTML = `<span><span>${label}</span><output>${fmt(comp[key])}</output></span>`;
+      const i = Object.assign(document.createElement('input'), { type: 'range', min, max, step, value: comp[key] });
+      i.oninput = () => { comp[key] = Number(i.value); row.querySelector('output').textContent = fmt(comp[key]); };
+      row.appendChild(i);
+      el.querySelector('.knobs').appendChild(row);
+    }
+    this.refreshInspector();
+  }
+
+  refreshInspector() {
+    const ref = this.selection;
+    const live = document.querySelector('#inspector .live');
+    if (!ref || !live) return;
+    const kv = (rows) => `<table>${rows.map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join('')}</table>`;
+    let html;
+    if (ref.kind === 'job') {
+      const j = ref.job;
+      html = kv([
+        ['Fate', j.fate === 'lost' ? '<b class="bad">lost</b>' : esc(j.fate)],
+        ['Times processed', j.executions || 0],
+        ['Times succeeded', j.completions > 1 ? `<b class="dup">${j.completions}</b>` : j.completions],
+        ['Age', `${(this.sim.time - j.createdAt).toFixed(1)}s`],
+      ]);
+      html += '<h4>History</h4><ol class="hist">' + j.history.map((h) => `<li><time>${h.t.toFixed(1)}</time>${esc(h.msg)}</li>`).join('') + '</ol>';
+    } else {
+      const comp = this.findComponent(ref);
+      if (!comp) { live.innerHTML = '<p class="muted">This component has exited.</p>'; return; }
+      const info = this.stack.inspect[comp.kind](comp, this.sim);
+      html = kv(info.rows);
+      if (info.jobs?.length) {
+        html += '<h4>Holding</h4>' + info.jobs.slice(0, 20).map((j) => `<a data-job="${j.id}">#${j.id}</a>`).join(' ');
+        this.jobLinks = new Map(info.jobs.map((j) => [j.id, j]));
+      }
+    }
+    live.innerHTML = html;
+    live.querySelectorAll('a[data-job]').forEach((a) => {
+      a.onclick = () => this.app.view.select({ kind: 'job', job: this.jobLinks.get(Number(a.dataset.job)) });
+    });
+  }
+
+  // ---------- log, headline, charts ----------
+
+  addLog(e) {
+    const el = $('#log');
+    const row = document.createElement('div');
+    row.className = `ev ${e.level}`;
+    row.innerHTML = `<time>${e.t.toFixed(1)}s</time>${esc(e.msg)}`;
+    el.prepend(row);
+    while (el.childElementCount > 150) el.lastChild.remove();
+  }
+
+  refresh() {
+    $('#stats').innerHTML = this.stack.headline(this.sim)
+      .map(([k, v, cls = '']) => `<div class="stat ${cls}"><b>${v}</b><span>${k}</span></div>`).join('');
+    this.syncKnobs();
+    this.refreshInspector();
+    const canvases = document.querySelectorAll('footer canvas');
+    this.stack.charts.forEach((ch, i) => canvases[i] && drawChart(canvases[i], this.sim.series, ch));
+  }
+}
+
+function drawChart(canvas, series, { title, lines }) {
+  const dpr = devicePixelRatio;
+  const W = canvas.clientWidth, H = canvas.clientHeight;
+  if (canvas.width !== W * dpr) { canvas.width = W * dpr; canvas.height = H * dpr; }
+  const g = canvas.getContext('2d');
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, W, H);
+  const pad = { l: 30, r: 8, t: 20, b: 14 };
+  const max = Math.max(4, ...series.flatMap((p) => lines.map(([k]) => p[k])));
+  g.font = '10px ui-monospace, monospace';
+  g.fillStyle = '#8b95a7';
+  g.fillText(title, pad.l, 12);
+  let lx = pad.l + g.measureText(title).width + 12;
+  for (const [, color, name] of lines) {
+    g.fillStyle = color;
+    g.fillRect(lx, 6, 8, 3);
+    g.fillStyle = '#8b95a7';
+    g.fillText(name, lx + 11, 12);
+    lx += g.measureText(name).width + 22;
+  }
+  g.strokeStyle = '#262c38';
+  g.beginPath();
+  for (const f of [0, 0.5, 1]) {
+    const y = pad.t + (H - pad.t - pad.b) * (1 - f);
+    g.moveTo(pad.l, y);
+    g.lineTo(W - pad.r, y);
+    g.fillText(Math.round(max * f * 10) / 10, 2, y + 3);
+  }
+  g.stroke();
+  if (series.length < 2) return;
+  const t0 = series[0].t, t1 = series.at(-1).t;
+  const x = (t) => pad.l + ((t - t0) / Math.max(1, t1 - t0)) * (W - pad.l - pad.r);
+  const y = (v) => pad.t + (H - pad.t - pad.b) * (1 - v / max);
+  for (const [k, color] of lines) {
+    g.strokeStyle = color;
+    g.lineWidth = 1.5;
+    g.beginPath();
+    series.forEach((p, i) => (i ? g.lineTo(x(p.t), y(p[k])) : g.moveTo(x(p.t), y(p[k]))));
+    g.stroke();
+  }
+}

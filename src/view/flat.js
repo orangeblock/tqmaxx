@@ -1,0 +1,270 @@
+// 2D canvas renderer. Lays out the stack's columns, asks a per-kind drawer to paint
+// each component, then draws connections and the frames travelling on them.
+
+import { DRAWERS } from './drawers.js';
+
+const W = 1280;
+const H = 720;
+const GUTTER = 70;
+
+export const C = {
+  bg: '#0f1218', panel: '#161b25', panel2: '#1b2230', line: '#2a3242', text: '#d6dce6',
+  muted: '#8b95a7', faint: '#4b5563', accent: '#7dd3fc', bad: '#ef4444', warn: '#f5b942', good: '#4ade80', dup: '#e879f9',
+};
+
+const FRAME_STYLE = {
+  publish: ['#4ea1ff', 9], deliver: ['#f5b942', 9], ack: ['#4ade80', 7], reject: ['#ff8a3d', 7],
+  confirm: ['#2dd4bf', 6], heartbeat: ['#64748b', 4], close: ['#ef4444', 8], consume: ['#a78bfa', 6], 'confirm.select': ['#a78bfa', 5],
+};
+
+export class FlatView {
+  constructor(container, onSelect) {
+    this.container = container;
+    this.onSelect = onSelect;
+    this.selected = null;
+    this.canvas = document.createElement('canvas');
+    this.canvas.style.cssText = 'display:block;width:100%;height:100%;cursor:pointer';
+    container.appendChild(this.canvas);
+    this.g = this.canvas.getContext('2d');
+    this.hits = [];
+    this.tokenHits = [];
+    this.canvas.addEventListener('click', (e) => this.pick(e));
+    new ResizeObserver(() => this.resize()).observe(container);
+    this.resize();
+  }
+
+  resize() {
+    const dpr = devicePixelRatio;
+    const w = this.container.clientWidth, h = this.container.clientHeight;
+    this.canvas.width = w * dpr;
+    this.canvas.height = h * dpr;
+    this.scale = Math.min(w / W, (h - 30) / H);
+    this.ox = (w - W * this.scale) / 2;
+    this.oy = 6;
+    this.dpr = dpr;
+  }
+
+  update(sim) {
+    this.sim = sim;
+  }
+
+  render() {
+    const sim = this.sim;
+    if (!sim) return;
+    const g = this.g;
+    g.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    g.fillStyle = C.bg;
+    g.fillRect(0, 0, this.canvas.width, this.canvas.height);
+    g.setTransform(this.dpr * this.scale, 0, 0, this.dpr * this.scale, this.dpr * this.ox, this.dpr * this.oy);
+    this.hits = [];
+    this.tokenHits = [];
+    this.ports = new Map();
+
+    const rects = this.layout(sim);
+    this.rects = rects;
+    // connections underneath components
+    const conns = sim.network.connections;
+    for (const [comp, r] of rects) this.ports.set(comp.id, portFor(comp, r));
+    for (const conn of conns) this.drawConnection(conn, rects);
+    for (const [comp, r] of rects) {
+      DRAWERS[comp.kind](this, comp, r, sim);
+      this.hit(r, { kind: comp.kind, id: comp.id });
+    }
+    for (const conn of conns) this.drawFrames(conn, rects);
+  }
+
+  layout(sim) {
+    const cols = sim.stack.layout(sim);
+    const usable = W - GUTTER * (cols.length - 1) - 20;
+    const rects = new Map();
+    let x = 10;
+    for (const col of cols) {
+      const w = usable * col.w;
+      const n = col.items.length;
+      const gap = 14;
+      const maxH = col.items.length === 1 && col.items[0].kind === 'rabbitmq' ? H - 20 : 150;
+      const h = Math.min(maxH, (H - 20 - gap * (n - 1)) / Math.max(n, 1));
+      const total = n * h + (n - 1) * gap;
+      let y = (H - total) / 2;
+      for (const item of col.items) {
+        rects.set(item, { x, y, w, h });
+        y += h + gap;
+      }
+      x += w + GUTTER;
+    }
+    return rects;
+  }
+
+  // Where a connection meets the broker: left edge for publishers, right edge for consumers,
+  // at the client's height so lines stay mostly horizontal.
+  brokerPort(conn, rects) {
+    const b = rects.get(conn.server);
+    const client = this.ports.get(conn.client.id);
+    if (!b || !client) return null;
+    const left = client[0] < b.x;
+    const y = Math.max(b.y + 50, Math.min(b.y + b.h - 20, client[1]));
+    return [left ? b.x : b.x + b.w, y];
+  }
+
+  endpoints(conn, rects) {
+    const c = this.ports.get(conn.client.id);
+    const s = this.brokerPort(conn, rects);
+    return c && s ? { client: c, server: s } : null;
+  }
+
+  drawConnection(conn, rects) {
+    const ends = this.endpoints(conn, rects);
+    if (!ends) return;
+    const half = conn.open.client !== conn.open.server;
+    let color = 'rgba(100,116,139,0.5)', dash = null;
+    if (conn.partitioned) { color = C.bad; dash = [6, 5]; }
+    else if (half) { color = C.warn; dash = [3, 4]; }
+    else if (conn.dead) { color = 'rgba(100,116,139,0.2)'; dash = [2, 4]; }
+    this.curve(ends.client, ends.server, color, 1.5, dash);
+    if (conn.partitioned) {
+      const [mx, my] = bez(ends.client, ends.server, 0.5);
+      const g = this.g;
+      g.strokeStyle = C.bad;
+      g.lineWidth = 2.5;
+      g.beginPath();
+      g.moveTo(mx - 6, my - 6); g.lineTo(mx + 6, my + 6);
+      g.moveTo(mx + 6, my - 6); g.lineTo(mx - 6, my + 6);
+      g.stroke();
+    }
+  }
+
+  drawFrames(conn, rects) {
+    const ends = this.endpoints(conn, rects);
+    if (!ends) return;
+    conn.frames.forEach((f, i) => {
+      const from = ends[f.from], to = ends[conn.peer(f.from)];
+      const [color, size] = FRAME_STYLE[f.frame.type] ?? ['#ffffff', 6];
+      // stalled frames pile up at the sender
+      const t = conn.partitioned || conn.hostGone ? Math.min(0.12, i * 0.01) : Math.min(1, f.t);
+      const [x, y] = bez(from, to, t);
+      this.token(x, y, size, color, f.frame.msg?.job ?? null);
+    });
+  }
+
+  // ---------- primitives used by drawers ----------
+
+  curve(a, b, color, width = 1, dash = null) {
+    const g = this.g;
+    const dx = Math.max(40, Math.abs(b[0] - a[0]) / 2) * (b[0] >= a[0] ? 1 : -1);
+    g.beginPath();
+    g.moveTo(...a);
+    g.bezierCurveTo(a[0] + dx, a[1], b[0] - dx, b[1], ...b);
+    g.strokeStyle = color;
+    g.lineWidth = width;
+    g.setLineDash(dash || []);
+    g.stroke();
+    g.setLineDash([]);
+  }
+
+  box(r, fill, stroke = C.line, radius = 8) {
+    const g = this.g;
+    g.beginPath();
+    g.roundRect(r.x, r.y, r.w, r.h, radius);
+    g.fillStyle = fill;
+    g.fill();
+    g.strokeStyle = stroke;
+    g.lineWidth = stroke === C.line ? 1 : 2;
+    g.stroke();
+  }
+
+  text(s, x, y, color = C.text, size = 12, weight = 400, align = 'left') {
+    const g = this.g;
+    g.font = `${weight} ${size}px ui-sans-serif, system-ui, -apple-system, sans-serif`;
+    g.fillStyle = color;
+    g.textAlign = align;
+    g.fillText(s, x, y);
+  }
+
+  mono(s, x, y, color = C.muted, size = 11, align = 'left') {
+    const g = this.g;
+    g.font = `${size}px ui-monospace, monospace`;
+    g.fillStyle = color;
+    g.textAlign = align;
+    g.fillText(s, x, y);
+  }
+
+  token(x, y, size, color, job, { hollow = false, ring = null, alpha = 1 } = {}) {
+    const g = this.g;
+    g.globalAlpha = alpha;
+    g.beginPath();
+    g.roundRect(x - size / 2, y - size / 2, size, size, 2);
+    if (hollow) {
+      g.strokeStyle = color;
+      g.lineWidth = 1.5;
+      g.stroke();
+    } else {
+      g.fillStyle = color;
+      g.fill();
+    }
+    if (ring) {
+      g.strokeStyle = ring;
+      g.lineWidth = 1.5;
+      g.beginPath();
+      g.roundRect(x - size / 2 - 2, y - size / 2 - 2, size + 4, size + 4, 3);
+      g.stroke();
+    }
+    g.globalAlpha = 1;
+    if (job) this.tokenHits.push({ x, y, r: Math.max(size, 8), job });
+  }
+
+  bar(x, y, w, frac, color, h = 3) {
+    const g = this.g;
+    g.fillStyle = '#262d3a';
+    g.fillRect(x, y, w, h);
+    g.fillStyle = color;
+    g.fillRect(x, y, w * Math.max(0, Math.min(1, frac)), h);
+  }
+
+  hit(r, ref) {
+    this.hits.push({ r, ref });
+    if (this.selected && this.selected.id === ref.id) {
+      const g = this.g;
+      g.beginPath();
+      g.roundRect(r.x - 4, r.y - 4, r.w + 8, r.h + 8, 10);
+      g.strokeStyle = C.accent;
+      g.lineWidth = 2;
+      g.stroke();
+    }
+  }
+
+  pick(e) {
+    const rect = this.canvas.getBoundingClientRect();
+    const x = (e.clientX - rect.left - this.ox) / this.scale;
+    const y = (e.clientY - rect.top - this.oy) / this.scale;
+    for (let i = this.tokenHits.length - 1; i >= 0; i--) {
+      const t = this.tokenHits[i];
+      if (Math.abs(x - t.x) <= t.r / 2 + 2 && Math.abs(y - t.y) <= t.r / 2 + 2) return this.select({ kind: 'job', job: t.job });
+    }
+    for (let i = this.hits.length - 1; i >= 0; i--) {
+      const { r, ref } = this.hits[i];
+      if (x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h) return this.select(ref);
+    }
+    this.select(null);
+  }
+
+  select(ref) {
+    this.selected = ref && ref.kind !== 'job' ? ref : null;
+    this.onSelect(ref);
+  }
+}
+
+function portFor(comp, r) {
+  if (comp.kind === 'publisher') return [r.x + r.w, r.y + r.h / 2];
+  if (comp.kind === 'consumer') return [r.x, r.y + r.h / 2];
+  return [r.x, r.y + r.h / 2];
+}
+
+export function bez(a, b, t) {
+  const dx = Math.max(40, Math.abs(b[0] - a[0]) / 2) * (b[0] >= a[0] ? 1 : -1);
+  const p1 = [a[0] + dx, a[1]], p2 = [b[0] - dx, b[1]];
+  const u = 1 - t;
+  return [
+    u * u * u * a[0] + 3 * u * u * t * p1[0] + 3 * u * t * t * p2[0] + t * t * t * b[0],
+    u * u * u * a[1] + 3 * u * u * t * p1[1] + 3 * u * t * t * p2[1] + t * t * t * b[1],
+  ];
+}
