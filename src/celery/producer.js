@@ -4,6 +4,7 @@
 
 import { AmqpClient } from '../amqp/client.js';
 import { ProducerPool, uuid } from './pool.js';
+import { ResultConsumer } from './backend.js';
 
 export { RETRY_POLICY } from './pool.js';
 
@@ -29,6 +30,7 @@ export class CeleryProducer extends AmqpClient {
     this.publisher = new ProducerPool(this);
     this.stats = this.publisher.stats;
     this.stats.calls = 0;
+    this.results = new ResultConsumer(this);
     this.acc = sim.engine.random();
     this.engine.onTick((dt) => this.tick(dt));
   }
@@ -84,12 +86,24 @@ export class CeleryProducer extends AmqpClient {
       expires: c.expires > 0 ? now + c.expires : null,
     });
     engine.jobLog(job, `apply_async('${TASK_NAME}') id ${id.slice(0, 8)}…${c.countdown > 0 ? ` countdown=${c.countdown}` : ''}${c.expires > 0 ? ` expires=${c.expires}` : ''}`);
-    this.publisher.send(job, message);
+    this.publisher.send(job, message, { onReturn: () => this.afterReturn(job) });
     return job;
+  }
+
+  // App behaviour: the request then waits for the result, at once or after a delay.
+  // ref: CEL-GET
+  afterReturn(job) {
+    const c = this.sim.cfg;
+    if (c.resultGet !== 'get') return;
+    const results = this.results;
+    this.engine.after(c.getDelay, () => {
+      if (this.process === 'running' && results === this.results) results.get(job);
+    });
   }
 
   onDeath() {
     this.publisher.dropCalls();
+    this.results.dropAll();
   }
 
   kill() {
@@ -97,6 +111,7 @@ export class CeleryProducer extends AmqpClient {
     this.engine.log('error', `${this.name}: process killed`);
     this.die();
     this.publisher.closeAll('client process exited');
+    this.results.close('client process exited');
   }
 
   crashHost() {
@@ -104,6 +119,13 @@ export class CeleryProducer extends AmqpClient {
     this.engine.log('error', `${this.name}: host lost`);
     this.die();
     this.publisher.vanishAll('host lost');
+    this.results.close('host lost', { vanish: true });
+  }
+
+  restart() {
+    if (this.process !== 'dead' || this.removed) return;
+    this.results = new ResultConsumer(this);
+    super.restart();
   }
 
   // Scaling down: the replica is shut down and never restarted.
@@ -112,12 +134,14 @@ export class CeleryProducer extends AmqpClient {
     this.process = 'dead';
     this.onDeath();
     this.publisher.closeAll('replica stopped');
+    this.results.close('replica stopped');
   }
 
   status() {
     if (this.process === 'dead') return super.status();
     if (this.waiting.length) return `${this.waiting.length} blocked on pool`;
     if (this.retrying.size) return `retrying ${this.retrying.size}`;
+    if (this.results.waiting.size) return `${this.results.waiting.size} in get()`;
     return 'running';
   }
 }

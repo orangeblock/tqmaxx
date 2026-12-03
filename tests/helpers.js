@@ -10,7 +10,7 @@ export function quietSim(cfg = {}) {
     id: 'test',
     cfg: {
       producerCount: 0, workerCount: 0, reconnectInterval: 5, publishRate: 0, taskErrorRate: 0, downstreamErrorRate: 0,
-      downstreamLatency: 0, latency: 0.1, restartDelay: 0,
+      downstreamLatency: 0, latency: 0.1, redisLatency: 0.1, restartDelay: 0,
       // plain AMQP consumer settings (RabbitMQ tests)
       prefetch: 5, ackMode: 'manual', onError: 'requeue',
       ...cfg,

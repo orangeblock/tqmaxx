@@ -4,6 +4,7 @@
 import { AmqpClient } from '../amqp/client.js';
 import { ProducerPool, uuid } from './pool.js';
 import { taskMessage } from './producer.js';
+import { ResultBackend, records, BACKEND_RETRY } from './backend.js';
 
 const SPAWN_TIME = 0.5; // ref: A8
 
@@ -19,7 +20,9 @@ export class CeleryWorker extends AmqpClient {
     this.shutdown = null; // null | 'warm'
     this.slowFactor = 1;
     this.retries = 0;
-    this.stats = { succeeded: 0, failed: 0, workerLost: 0, timeLimit: 0, ackFailed: 0, retried: 0, revoked: 0 };
+    this.stats = { succeeded: 0, failed: 0, workerLost: 0, timeLimit: 0, ackFailed: 0, retried: 0, revoked: 0, resultLost: 0 };
+    this.backend = new ResultBackend(this, 'main'); // ref: A23
+    this.lastBackendError = -Infinity;
     this.startPool();
     this.engine.onTick(() => this.publisher.tick());
   }
@@ -106,6 +109,7 @@ export class CeleryWorker extends AmqpClient {
     this.engine.count('revoked');
     if (job.fate !== 'SUCCESS') job.fate = 'REVOKED';
     this.engine.jobLog(job, `REVOKED by ${this.name}: ${why} (TaskRevokedError)`);
+    this.mainWrite(job, 'REVOKED', { msg: why });
   }
 
   // ref: CEL-ETA, CEL-ETA-PREFETCH
@@ -166,12 +170,66 @@ export class CeleryWorker extends AmqpClient {
       outcome = 'softLimit';
     }
 
-    job.executions = (job.executions || 0) + 1;
-    engine.jobLog(job, `Executing in ${this.name} pid ${child.pid} (execution #${job.executions})`);
-    this.sim.downstream.active++;
     child.state = 'busy';
-    child.task = { req, start: engine.time, end: engine.time + dur, outcome };
-    child.task.timer = engine.after(dur, () => this.complete(child));
+    child.task = { req, outcome };
+    const begin = () => {
+      job.executions = (job.executions || 0) + 1;
+      engine.jobLog(job, `Executing in ${this.name} pid ${child.pid} (execution #${job.executions})`);
+      this.sim.downstream.active++;
+      Object.assign(child.task, { phase: 'running', start: engine.time, end: engine.time + dur });
+      child.task.timer = engine.after(dur, () => this.complete(child));
+    };
+    // ref: CEL-TRACK-STARTED
+    if (records(c, 'STARTED')) this.write(child, 'STARTED', { pid: child.pid, hostname: this.name }, begin);
+    else begin();
+  }
+
+  // A pool process writes a task state to the result backend and waits for it.
+  // ref: A22, A23
+  write(child, state, detail, then) {
+    const req = child.task.req;
+    child.task.phase = 'storing';
+    child.task.storing = state;
+    child.backend ??= new ResultBackend(this, `pid ${child.pid}`);
+    child.backend.store(req.msg.job, state, detail, () => {
+      if (child.task?.req !== req) return;
+      child.task.storing = null;
+      then();
+    }, (err) => {
+      if (child.task?.req === req) this.resultLost(child, req, state, err);
+    });
+  }
+
+  // The write still failed after the retry policy: the task ends with an internal error.
+  // ref: A22
+  resultLost(child, req, state, err) {
+    const job = req.msg.job;
+    this.stats.resultLost++;
+    this.engine.count('resultLost');
+    if (state === 'STARTED') job.fate = 'FAILURE';
+    this.engine.jobLog(job, `Storing ${state} failed after ${BACKEND_RETRY.maxRetries} retries (${err}): internal error, ${state === 'STARTED' ? 'the task did not run' : 'the task ran but its state is lost'}`);
+    this.backendError(`retry limit exceeded writing to the Redis result backend (${err})`);
+    child.task = null;
+    if (this.acksLate) this.settle(req, 'ack');
+    this.afterTask(child);
+  }
+
+  // The main process records states it decides itself, without waiting for Redis.
+  // ref: A23
+  mainWrite(job, state, detail) {
+    if (!records(this.sim.cfg, state) || !job.message) return;
+    this.backend.store(job, state, detail, undefined, (err) => {
+      this.stats.resultLost++;
+      this.engine.count('resultLost');
+      this.engine.jobLog(job, `${this.name}: storing ${state} failed (${err})`);
+      this.backendError(`could not store ${state} (${err})`);
+    });
+  }
+
+  backendError(msg) {
+    if (this.engine.time - this.lastBackendError < 2) return;
+    this.lastBackendError = this.engine.time;
+    this.engine.log('error', `${this.name}: ${msg}`);
   }
 
   complete(child) {
@@ -179,13 +237,16 @@ export class CeleryWorker extends AmqpClient {
     const job = req.msg.job;
     const engine = this.engine;
     this.sim.downstream.active--;
-    child.task = null;
+    child.task.phase = 'ended';
 
     if (outcome === 'killed' || outcome === 'hardLimit') {
+      child.task = null;
       this.processDied(child, req, outcome === 'killed' ? 'OOM killer (SIGKILL)' : 'hard time limit');
       return;
     }
+    let state, detail, retried;
     if (outcome === 'success') {
+      state = 'SUCCESS';
       this.stats.succeeded++;
       job.completions++;
       job.fate = 'SUCCESS';
@@ -197,18 +258,26 @@ export class CeleryWorker extends AmqpClient {
         engine.log('warn', `Task #${job.id} executed more than once`);
       }
       engine.jobLog(job, `SUCCESS in ${this.name}`);
-    } else if (outcome === 'raise' && this.retryOnError(req)) {
-      this.afterTask(child);
-      return;
+    } else if (outcome === 'raise' && (retried = this.retryOnError(req))) {
+      state = 'RETRY';
+      detail = retried;
     } else {
       // ref: CEL-ACK-ON-FAILURE
+      state = 'FAILURE';
+      detail = { exc: outcome === 'softLimit' ? 'SoftTimeLimitExceeded' : 'RuntimeError' };
       this.stats.failed++;
       engine.count('failed');
       if (job.fate !== 'SUCCESS') job.fate = 'FAILURE';
       engine.jobLog(job, outcome === 'softLimit' ? 'FAILURE: SoftTimeLimitExceeded (task did not catch it)' : 'FAILURE: task raised');
     }
-    if (this.acksLate) this.settle(req, 'ack');
-    this.afterTask(child);
+    // The state is written before the late ack (the worker acks once the process reports back).
+    const finish = () => {
+      child.task = null;
+      if (this.acksLate && state !== 'RETRY') this.settle(req, 'ack');
+      this.afterTask(child);
+    };
+    if (records(this.sim.cfg, state)) this.write(child, state, detail, finish);
+    else finish();
   }
 
   // A pool process died while running a task (OOM, hard limit, manual SIGKILL).
@@ -221,19 +290,22 @@ export class CeleryWorker extends AmqpClient {
       engine.count('failed');
       job.fate = job.fate === 'SUCCESS' ? job.fate : 'FAILURE';
       engine.jobLog(job, 'FAILURE: TimeLimitExceeded, process killed');
+      this.mainWrite(job, 'FAILURE', { exc: 'TimeLimitExceeded' });
       if (this.acksLate) this.settle(req, 'ack');
     } else {
       this.stats.workerLost++;
       engine.count('workerLost');
       // ref: CEL-RETRY-ON-WORKER-LOST (takes precedence over reject_on_worker_lost)
-      if (this.sim.cfg.retryOnWorkerLost && this.retry(req, this.sim.cfg.defaultRetryDelay, 'WorkerLostError')) {
-        // retried
+      let retried;
+      if (this.sim.cfg.retryOnWorkerLost && (retried = this.retry(req, this.sim.cfg.defaultRetryDelay, 'WorkerLostError'))) {
+        this.mainWrite(job, 'RETRY', retried);
       } else if (this.acksLate && this.sim.cfg.rejectOnWorkerLost) {
         engine.jobLog(job, 'WorkerLostError: task_reject_on_worker_lost, requeued');
         this.settle(req, 'requeue');
       } else {
         if (job.fate !== 'SUCCESS') job.fate = 'FAILURE';
         engine.jobLog(job, 'FAILURE: WorkerLostError (message acknowledged, will not run again)');
+        this.mainWrite(job, 'FAILURE', { exc: 'WorkerLostError' });
         if (this.acksLate) this.settle(req, 'ack');
       }
     }
@@ -256,7 +328,7 @@ export class CeleryWorker extends AmqpClient {
   }
 
   // Publishes the task again (same id, retries + 1, countdown) and acks the original.
-  // Returns false when max_retries is exhausted: the caller then fails the task.
+  // Returns the RETRY state detail, or false when max_retries is exhausted: the caller then fails the task.
   // ref: CEL-RETRY, CEL-MAX-RETRIES, A15
   retry(req, delay, why) {
     const c = this.sim.cfg;
@@ -284,10 +356,12 @@ export class CeleryWorker extends AmqpClient {
       },
     });
     if (this.acksLate) this.settle(req, 'ack');
-    return true;
+    return { msg: `Retry in ${delay.toFixed(1)}s` };
   }
 
+  // The old process exits, closing its Redis connection (ref: OS-EXIT-CLOSES-FDS).
   replace(child) {
+    child.backend?.close('pool process exited');
     const i = this.children.indexOf(child);
     this.children[i] = this.newChild(SPAWN_TIME);
     this.engine.after(SPAWN_TIME + 0.001, () => this.schedule());
@@ -328,10 +402,8 @@ export class CeleryWorker extends AmqpClient {
       this.replace(child);
       return;
     }
-    child.task.timer.cancel();
     const req = child.task.req;
-    this.sim.downstream.active--;
-    child.task = null;
+    this.abort(child);
     this.processDied(child, req, 'SIGKILL');
   }
 
@@ -345,11 +417,9 @@ export class CeleryWorker extends AmqpClient {
     // ref: CEL-CONN-LOSS
     if (this.sim.cfg.cancelOnConnLoss && this.acksLate && this.process === 'running') {
       for (const child of this.children) {
-        if (!child.task || child.task.req.conn !== conn) continue;
-        child.task.timer.cancel();
-        this.sim.downstream.active--;
+        if (child.task?.phase !== 'running' || child.task.req.conn !== conn) continue;
         this.engine.jobLog(child.task.req.msg.job, 'Cancelled: connection lost (worker_cancel_long_running_tasks_on_connection_loss)');
-        child.task = null;
+        this.abort(child);
         this.replace(child);
       }
     }
@@ -360,18 +430,31 @@ export class CeleryWorker extends AmqpClient {
   onDeath() {
     for (const child of this.children) {
       if (!child.task) continue;
-      child.task.timer.cancel();
-      this.sim.downstream.active--;
       const job = child.task.req.msg.job;
+      this.abort(child);
       if (this.acksLate) this.engine.jobLog(job, `${this.name} died mid-task; unacked, broker will redeliver`);
-      else this.engine.lose(job, `${this.name} died mid-task; it was acked before execution`);
-      child.task = null;
+      else if (job.fate !== 'SUCCESS') this.engine.lose(job, `${this.name} died mid-task; it was acked before execution`);
     }
+    this.closeBackends(this.hostLost ? 'host lost' : 'process exited', this.hostLost);
     for (const r of [...this.reserved, ...this.scheduled]) this.engine.jobLog(r.msg.job, `${this.name} died; reserved task is unacked, broker will redeliver`);
     for (const r of this.scheduled) r.timer.cancel();
     this.reserved = [];
     this.scheduled = [];
     this.publisher.dropCalls();
+  }
+
+  // A task stops wherever it is: running (the downstream call is abandoned) or writing its state.
+  abort(child) {
+    const t = child.task;
+    if (t.phase === 'running') {
+      t.timer.cancel();
+      this.sim.downstream.active--;
+    }
+    child.task = null;
+  }
+
+  closeBackends(reason, vanish = false) {
+    for (const b of [this.backend, ...this.children.map((ch) => ch.backend)]) b?.close(reason, { vanish });
   }
 
   kill() {
@@ -382,13 +465,16 @@ export class CeleryWorker extends AmqpClient {
 
   crashHost() {
     if (this.process === 'dead') return;
+    this.hostLost = true;
     super.crashHost();
+    this.hostLost = false;
     this.publisher.vanishAll('host lost');
   }
 
   restart() {
     if (this.process !== 'dead' || this.removed) return;
     this.startPool();
+    this.backend = new ResultBackend(this, 'main');
     super.restart();
   }
 
@@ -413,6 +499,7 @@ export class CeleryWorker extends AmqpClient {
     this.process = 'dead';
     this.conn?.close('client', { reason });
     this.publisher.closeAll(reason);
+    this.closeBackends(reason);
     this.sim.removeWorker(this);
   }
 

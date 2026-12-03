@@ -1,5 +1,5 @@
 // TCP-like connections between components. Reliable and ordered with constant latency
-// (ref: A5). Frames are lost only when the receiving side has already closed.
+// per link: the server's own `latency` if it has one, else the network setting (ref: A5). Frames are lost only when the receiving side has already closed.
 // Each side keeps its own view of whether the connection is open, because after a
 // partition or a host crash the two sides find out at different times.
 
@@ -86,8 +86,8 @@ export class Network {
 
   step(dt) {
     const now = this.engine.time;
-    const progress = dt / this.cfg.latency;
     for (const conn of this.connections) {
+      const progress = dt / (conn.server.latency ?? this.cfg.latency);
       if (conn.broken) conn.brokenSince ??= now;
       else conn.brokenSince = null;
       // frames stall while partitioned and resume when it heals, as TCP retransmits

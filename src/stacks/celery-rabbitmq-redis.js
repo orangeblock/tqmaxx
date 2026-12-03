@@ -1,6 +1,6 @@
 // Stack preset: Celery 5.7 + RabbitMQ 4.4 + Redis 8 (see docs/PLAN.md).
-// Phase 3: Celery producers (apply_async) -> RabbitMQ node -> Celery workers.
-// The Redis result backend arrives in phase 5.
+// Celery producers (apply_async) -> RabbitMQ node -> Celery workers, with task states
+// written to a Redis result backend and read back by AsyncResult.get().
 
 import { RabbitNode } from '../rabbitmq/node.js';
 import { Downstream } from '../rabbitmq/clients.js';
@@ -8,6 +8,8 @@ import { CeleryWorker } from '../celery/worker.js';
 import { CeleryProducer, RETRY_POLICY } from '../celery/producer.js';
 import { rate } from '../core/sim.js';
 import { heartbeatOf } from '../amqp/client.js';
+import { RedisServer } from '../redis/server.js';
+import { metaKey, taskId } from '../celery/backend.js';
 
 const defaults = {
   producerCount: 2,
@@ -40,10 +42,20 @@ const defaults = {
   retryJitter: true, // ref: CEL-RETRY-BACKOFF
   retryOnWorkerLost: false, // ref: CEL-RETRY-ON-WORKER-LOST
   etaTaskLimit: 0, // ref: CEL-ETA-LIMIT (0 = no limit)
+  resultExpires: 86400, // ref: CEL-RESULT-EXPIRES (1 day; 0 = never)
+  ignoreResult: false, // ref: CEL-IGNORE-RESULT
+  storeErrorsEvenIfIgnored: false, // ref: CEL-IGNORE-RESULT
+  trackStarted: false, // ref: CEL-TRACK-STARTED
+  redisSocketTimeout: 120, // ref: CEL-REDIS-TIMEOUTS
+  redisPersistence: 'rdb', // ref: REDIS-RDB, REDIS-AOF ('rdb' | 'aof' | 'none')
+  resultGet: 'off', // app behaviour: 'off' (fire and forget) | 'get' (AsyncResult.get() after apply_async)
+  getTimeout: 0, // ref: CEL-GET (0 = None, wait forever)
+  getDelay: 0, // app behaviour: seconds between apply_async returning and get()
   taskTime: 0.8,
   taskErrorRate: 0.02,
   restartDelay: 10,
   latency: 0.35,
+  redisLatency: 0.1,
   downstreamLatency: 0.2,
   downstreamErrorRate: 0,
 };
@@ -51,12 +63,13 @@ const defaults = {
 function build(sim) {
   const c = sim.cfg;
   sim.broker = new RabbitNode(sim);
+  sim.redis = new RedisServer(sim);
   sim.downstream = new Downstream(sim);
   sim.producers = [];
   sim.workers = [];
   let pN = 0, wN = 0;
 
-  sim.find = (id) => [sim.broker, sim.downstream, ...sim.producers, ...sim.workers].find((x) => x.id === id);
+  sim.find = (id) => [sim.broker, sim.redis, sim.downstream, ...sim.producers, ...sim.workers].find((x) => x.id === id);
   sim.addProducer = () => {
     const p = new CeleryProducer(sim, `app-${++pN}`);
     sim.producers.push(p);
@@ -287,6 +300,59 @@ const scenarios = [
     refs: ['CEL-RETRY-ON-WORKER-LOST', 'CEL-WORKER-LOST', 'CEL-MAX-RETRIES'],
   },
   {
+    id: 'results',
+    name: 'Results: get() via the Redis backend',
+    watch: 'Every request now calls AsyncResult.get() after apply_async, and task_track_started is on. The pool process writes each state to Redis (key celery-task-meta-<id>, TTL result_expires = 1 day) and publishes it on a channel of the same name. get() subscribes to that channel, then reads the key once, so it catches a result written before it subscribed. PENDING is never written: it is what any unknown id looks like. Keys pile up in Redis until they expire. Click a message to see its stored state.',
+    cfg: { resultGet: 'get', trackStarted: true },
+    refs: ['CEL-RESULT-KEY', 'CEL-STATES', 'CEL-PENDING', 'CEL-TRACK-STARTED', 'CEL-GET', 'CEL-RESULT-EXPIRES', 'REDIS-PUBSUB', 'A20', 'A23'],
+  },
+  {
+    id: 'result-expired',
+    name: 'Result expired before it was read',
+    watch: 'result_expires is 20s, and the app checks each result 25s after sending the task. By then the key has expired, so the task looks PENDING, exactly like an unknown id. get() waits for a result that will never come and raises TimeoutError after 20s. Lower "call get() after" below 20s, or raise result_expires.',
+    cfg: { resultGet: 'get', resultExpires: 20, getDelay: 25, getTimeout: 20 },
+    refs: ['CEL-RESULT-EXPIRES', 'CEL-PENDING', 'CEL-GET', 'REDIS-SET-EX', 'REDIS-EXPIRE'],
+  },
+  {
+    id: 'redis-crash',
+    name: 'Redis restart loses results (default RDB)',
+    watch: 'Callers check results 8s after sending. Redis crashes at t=15s and restarts at t=22s. By default it saves an RDB snapshot only after 300s with 100+ changes, so nothing is on disk yet: every stored result is gone. Pool processes writing during the outage retry once a second (20 times) and succeed after the restart. Callers already in get() reconnect, resubscribe and read their key again: those whose result was lost see PENDING and wait forever (get() has no timeout by default), for tasks that already ran. Switch persistence to AOF to lose only the last second.',
+    cfg: { resultGet: 'get', getDelay: 8 },
+    refs: ['REDIS-RDB', 'REDIS-AOF', 'CEL-REDIS-RETRY-POLICY', 'CEL-GET', 'CEL-PENDING', 'REDIS-PUBSUB', 'A20', 'A21', 'A25'],
+    setup: (sim) => {
+      at(sim, 15, () => sim.redis.crash());
+      at(sim, 22, () => sim.redis.start());
+    },
+  },
+  {
+    id: 'redis-down-long',
+    name: 'Redis down longer than the retry policy',
+    watch: 'Redis is down from t=10s to t=45s. A pool process that finishes a task must write its state before taking the next one: it retries the connection once a second, and after 20 retries (~19s) gives up with an internal error. The task ran, its message is acked, but its result is lost. Meanwhile every pool process is stuck retrying, so the queue backs up.',
+    cfg: { acksLate: true },
+    refs: ['CEL-REDIS-RETRY-POLICY', 'A21', 'A22', 'A23', 'CEL-ACK-LATE'],
+    setup: (sim) => {
+      at(sim, 10, () => sim.redis.crash());
+      at(sim, 45, () => sim.redis.start());
+    },
+  },
+  {
+    id: 'redis-partition',
+    name: 'Redis unreachable (partition)',
+    watch: 'Redis is cut off from t=10s to t=40s. Unlike a crash there is no error: a write simply gets no reply, and redis_socket_timeout is 120s, so every pool process hangs on its result write and the queue backs up. When the network heals the stalled replies arrive and work resumes. Lower redis_socket_timeout to 5s to see TimeoutError and retries instead.',
+    refs: ['CEL-REDIS-TIMEOUTS', 'CEL-REDIS-RETRY-POLICY', 'A21', 'A24'],
+    setup: (sim) => {
+      at(sim, 10, () => sim.redis.setPartitioned(true));
+      at(sim, 40, () => sim.redis.setPartitioned(false));
+    },
+  },
+  {
+    id: 'ignore-result',
+    name: 'ignore_result',
+    watch: 'task_ignore_result is on: workers write no states at all, so Redis stays empty and tasks finish without a round trip to it. get() returns None at once. Turn on task_store_errors_even_if_ignored to keep failures only.',
+    cfg: { ignoreResult: true, resultGet: 'get', taskErrorRate: 0.1 },
+    refs: ['CEL-IGNORE-RESULT', 'CEL-GET'],
+  },
+  {
     id: 'spike',
     name: 'Traffic spike',
     watch: 'At t=5s traffic jumps x3 for 25s, beyond the capacity of 4 pool processes. The backlog grows in the queue and drains afterwards. Try adding workers during the spike.',
@@ -305,6 +371,9 @@ const knobs = [
   { key: 'poolLimit', label: 'broker_pool_limit (0 = no pool)', options: [[0, '0 (no pool)'], [1, '1'], [3, '3'], [10, '10 (default)']], num: true, ref: 'CEL-POOL' },
   { key: 'countdown', label: 'countdown on new tasks (s, 0 = none)', min: 0, max: 120, step: 1, ref: 'CEL-ETA' },
   { key: 'expires', label: 'expires on new tasks (s, 0 = none)', min: 0, max: 120, step: 1, ref: 'CEL-EXPIRES' },
+  { key: 'resultGet', label: 'Then wait for the result', options: [['off', 'no (fire and forget)'], ['get', 'AsyncResult.get()']] },
+  { key: 'getDelay', label: 'call get() after (s)', min: 0, max: 120, step: 1 },
+  { key: 'getTimeout', label: 'get(timeout) (s, 0 = None)', min: 0, max: 120, step: 1, ref: 'CEL-GET' },
   { key: 'poisonRate', label: 'Poison task rate', min: 0, max: 0.5, step: 0.01, pct: true },
   { key: 'poisonKind', label: 'Poison task', options: [['raise', 'raises an exception'], ['oom', 'gets OOM-killed']] },
   { group: 'RabbitMQ' },
@@ -321,6 +390,13 @@ const knobs = [
   { key: 'maxTasksPerChild', label: 'worker_max_tasks_per_child (0 = none)', min: 0, max: 50, step: 1, ref: 'CEL-MAX-TASKS-PER-CHILD' },
   { key: 'etaTaskLimit', label: 'worker_eta_task_limit (0 = none)', min: 0, max: 50, step: 1, ref: 'CEL-ETA-LIMIT' },
   { key: 'retryOnWorkerLost', label: 'task_retry_on_worker_lost', bool: true, ref: 'CEL-RETRY-ON-WORKER-LOST' },
+  { group: 'Result backend (Redis)' },
+  { key: 'trackStarted', label: 'task_track_started', bool: true, ref: 'CEL-TRACK-STARTED' },
+  { key: 'ignoreResult', label: 'task_ignore_result', bool: true, ref: 'CEL-IGNORE-RESULT' },
+  { key: 'storeErrorsEvenIfIgnored', label: 'task_store_errors_even_if_ignored', bool: true, ref: 'CEL-IGNORE-RESULT' },
+  { key: 'resultExpires', label: 'result_expires', options: [[86400, '1 day (default)'], [3600, '1 hour'], [60, '60 s'], [20, '20 s'], [0, '0 (never)']], num: true, ref: 'CEL-RESULT-EXPIRES' },
+  { key: 'redisSocketTimeout', label: 'redis_socket_timeout (s)', min: 1, max: 120, step: 1, ref: 'CEL-REDIS-TIMEOUTS' },
+  { key: 'redisPersistence', label: 'Redis persistence', options: [['rdb', 'RDB snapshots (default)'], ['aof', 'AOF, fsync every second'], ['none', 'none']], ref: 'REDIS-RDB' },
   { group: 'Task code: on exception' },
   { key: 'onTaskError', label: 'When the task raises', options: [['fail', 'let it fail'], ['retry', 'self.retry(exc=exc)'], ['autoretry', 'autoretry_for=(Exception,)']], ref: 'CEL-RETRY' },
   { key: 'maxRetries', label: 'max_retries (-1 = None, forever)', min: -1, max: 10, step: 1, ref: 'CEL-MAX-RETRIES' },
@@ -334,6 +410,7 @@ const knobs = [
   { key: 'restartDelay', label: 'Supervisor restart delay (s, 0 = never)', min: 0, max: 60, step: 1 },
   { group: 'Environment' },
   { key: 'latency', label: 'Network latency (s)', min: 0.1, max: 2, step: 0.05, ref: 'A5' },
+  { key: 'redisLatency', label: 'Network latency to Redis (s)', min: 0.01, max: 2, step: 0.01, ref: 'A5' },
   { key: 'downstreamLatency', label: 'Downstream latency (s)', min: 0, max: 10, step: 0.1 },
   { key: 'downstreamErrorRate', label: 'Downstream error rate', min: 0, max: 1, step: 0.01, pct: true },
 ];
@@ -360,6 +437,29 @@ const inspect = {
         ['Awaiting disk flush', b.pendingFlush.length],
       ],
       actions: [['Crash node', () => b.crash()], ['Start node', () => b.start()]],
+    };
+  },
+  redis: (sim) => {
+    const r = sim.redis;
+    const keys = [...r.data.values()].filter((e) => e.value?.job);
+    const persist = { rdb: `RDB: save 3600 1 300 100 60 10000 · ${r.stats.saves ? `last save ${(sim.time - r.lastSave).toFixed(0)}s ago` : 'no snapshot yet'} · ${r.dirty} change(s) since`, aof: 'AOF, appendfsync everysec', none: 'off' }[sim.cfg.redisPersistence];
+    return {
+      title: `Redis ${r.name}`,
+      explain: 'The result backend. Each task state is a string key celery-task-meta-<task id> with a TTL of result_expires, also published on a channel of the same name for callers waiting in get(). Pub/sub is fire and forget: a caller not subscribed at that moment never sees the message. By default Redis keeps data in memory and snapshots it to disk (RDB) only every few minutes, so a crash loses what changed since.',
+      refs: ['CEL-RESULT-KEY', 'CEL-RESULT-EXPIRES', 'REDIS-SET-EX', 'REDIS-EXPIRE', 'REDIS-PUBSUB', 'REDIS-RDB', 'REDIS-AOF', 'A20', 'A25'],
+      rows: [
+        ['Status', r.up ? (r.partitioned ? '<b class="bad">unreachable (partition)</b>' : 'running') : '<b class="bad">DOWN</b>'],
+        ['Version', '8.x (modelled)'],
+        ['Keys', r.keyCount],
+        ['By state', ['STARTED', 'RETRY', 'SUCCESS', 'FAILURE', 'REVOKED'].map((st) => `${st} ${keys.filter((e) => e.value.status === st).length}`).join(' · ')],
+        ['Persistence', persist],
+        ['Keys in last snapshot', sim.cfg.redisPersistence === 'rdb' ? r.snapshot.size : '-'],
+        ['Subscribed channels', r.channels.size],
+        ['Connections', r.conns.size],
+        ['Commands / published / expired', `${r.stats.commands} / ${r.stats.published} / ${r.stats.expired}`],
+      ],
+      jobs: keys.slice(-20).map((e) => e.value.job),
+      actions: [['Crash', () => r.crash()], ['Start', () => r.start()], [toggle(r.partitioned, 'Heal partition', 'Partition'), () => r.setPartitioned(!r.partitioned)]],
     };
   },
   exchange: (sim) => ({
@@ -434,8 +534,10 @@ const inspect = {
         ['OperationalError raised', p.stats.errors],
         ['Connections opened', p.stats.opened],
         ['Retry policy', `${rp.maxRetries} retries, ${rp.intervalStart}s +${rp.intervalStep}s, max ${rp.intervalMax}s`],
+        ['Requests in get()', p.results.waiting.size],
+        ['get(): result / raised / TimeoutError / backend error / None', `${p.results.stats.ok} / ${p.results.stats.raised} / ${p.results.stats.timeouts} / ${p.results.stats.errors} / ${p.results.stats.none}`],
       ],
-      jobs: [...pending.map((e) => e.call.job), ...p.waiting.map((c) => c.job)],
+      jobs: [...pending.map((e) => e.call.job), ...p.waiting.map((c) => c.job), ...[...p.results.waiting.values()].map((w) => w.job)],
       actions: [['Kill process', () => p.kill()], ['Host lost', () => p.crashHost()], [toggle(p.partitioned, 'Heal partition', 'Partition'), () => p.setPartitioned(!p.partitioned)]],
     };
   },
@@ -445,7 +547,7 @@ const inspect = {
     return {
       title: `Celery ${wk.name}`,
       explain: 'The main process holds the broker connection and the reserved (prefetched) tasks. A prefork pool of child processes executes them. Click a pool process or the reserved area for details.',
-      refs: ['CEL-CONCURRENCY', 'CEL-PREFETCH', 'CEL-RESERVED', 'CEL-ACK-EARLY', 'CEL-ACK-LATE', 'CEL-KILL', 'CEL-RECONNECT', 'CEL-ETA-PREFETCH', 'CEL-RETRY', 'A6', 'A19'],
+      refs: ['CEL-CONCURRENCY', 'CEL-PREFETCH', 'CEL-RESERVED', 'CEL-ACK-EARLY', 'CEL-ACK-LATE', 'CEL-KILL', 'CEL-RECONNECT', 'CEL-ETA-PREFETCH', 'CEL-RETRY', 'A6', 'A19', 'A22', 'A23'],
       rows: [
         ['Status', wk.status()],
         ['Concurrency', `${wk.concurrency} (prefork)`],
@@ -459,6 +561,8 @@ const inspect = {
         ['Acks impossible (channel gone)', wk.stats.ackFailed],
         ['Retried / revoked', `${wk.stats.retried} / ${wk.stats.revoked}`],
         ['Retry publish pool', `${wk.publisher.inUse} in use / ${wk.publisher.slots.length} open`],
+        ['Processes writing a state', wk.children.filter((ch) => ch.task?.phase === 'storing').length],
+        ['States lost (backend)', wk.stats.resultLost],
       ],
       knobs: [['Slowdown factor', 'slowFactor', 1, 20, 0.5, (v) => `x${v}`]],
       target: wk,
@@ -478,12 +582,13 @@ const inspect = {
     const t = ch.task;
     return {
       title: `${wk.name} · pool process ${ch.pid}`,
-      explain: 'A prefork child process. It runs one task at a time. If it is killed (OOM killer, hard time limit, SIGKILL) the worker replaces it. The task gets WorkerLostError and its message is acked unless task_reject_on_worker_lost is set.',
-      refs: ['CEL-WORKER-LOST', 'CEL-TIME-LIMITS', 'CEL-MAX-TASKS-PER-CHILD', 'A6', 'A8'],
+      explain: 'A prefork child process. It runs one task at a time, then writes the task state to the result backend over its own Redis connection and waits for the reply before taking the next task. If it is killed (OOM killer, hard time limit, SIGKILL) the worker replaces it. The task gets WorkerLostError and its message is acked unless task_reject_on_worker_lost is set.',
+      refs: ['CEL-WORKER-LOST', 'CEL-TIME-LIMITS', 'CEL-MAX-TASKS-PER-CHILD', 'A6', 'A8', 'A21', 'A22', 'A23'],
       rows: [
-        ['State', ch.state],
+        ['State', t?.phase === 'storing' ? `writing ${t.storing} to Redis` : ch.state],
+        ['Redis connection', ch.backend?.redis.open ? 'open' : 'not open'],
         ['Task', t ? `#${t.req.msg.job.id}` : '-'],
-        ['Running for', t ? `${(sim.time - t.start).toFixed(1)}s` : '-'],
+        ['Running for', t?.start != null ? `${(sim.time - t.start).toFixed(1)}s` : '-'],
         ['Tasks done', `${ch.done}${sim.cfg.maxTasksPerChild ? ` / ${sim.cfg.maxTasksPerChild}` : ''}`],
       ],
       jobs: t ? [t.req.msg.job] : [],
@@ -522,16 +627,27 @@ const inspect = {
 export const stack = {
   id: 'celery-rabbitmq-redis',
   name: 'Celery + RabbitMQ + Redis',
-  phase: 'Phase 4: retries, ETA, expiry. Next: Redis result backend.',
+  phase: 'Phase 5: Redis result backend. Next: routing and multiple queues.',
   defaults,
   build,
   scenarios,
   knobs,
   inspect,
+  // Extra rows for the message inspector: what the result backend holds for this task.
+  jobRows(sim, job) {
+    const id = taskId(job);
+    if (!id) return [];
+    const r = sim.redis;
+    const m = r.peek(metaKey(id));
+    const ttl = r.up ? r.ttl(metaKey(id)) : null;
+    return [
+      ['Result backend', !r.up ? 'Redis down' : m ? `${m.status}${ttl > 0 ? ` (expires in ${ttl.toFixed(0)}s)` : ''}` : 'no key: PENDING'],
+    ];
+  },
   globalActions: [['Restart workers (apply settings)', (sim) => sim.rollingRestart()]],
   layout: (sim) => [
     { w: 0.14, items: sim.producers },
-    { w: 0.4, items: [sim.broker] },
+    { w: 0.4, items: [sim.broker, sim.redis], split: [0.7, 0.3] },
     { w: 0.3, items: sim.workers },
     { w: 0.16, items: [sim.downstream] },
   ],
@@ -548,11 +664,14 @@ export const stack = {
       failed: rate(now, last, 'failed') + rate(now, last, 'workerLost'),
       requeued: rate(now, last, 'requeued'),
       lost: rate(now, last, 'lost') + rate(now, last, 'publishFailed'),
+      resultLost: rate(now, last, 'resultLost'),
+      getTimeout: rate(now, last, 'getTimeout') + rate(now, last, 'getError'),
+      getWaiting: sim.producers.reduce((a, x) => a + x.results.waiting.size, 0),
     };
   },
   charts: [
-    { title: 'Messages', lines: [['ready', '#cbd5e1', 'ready'], ['unacked', '#f5b942', 'unacked'], ['reserved', '#a78bfa', 'reserved in workers'], ['scheduled', '#38bdf8', 'ETA held in workers']] },
-    { title: 'Per second', lines: [['published', '#4ea1ff', 'published'], ['completed', '#2dd4bf', 'success'], ['failed', '#fb7185', 'failure'], ['requeued', '#ff8a3d', 'requeued'], ['retried', '#38bdf8', 'retried'], ['revoked', '#94a3b8', 'revoked'], ['lost', '#ef4444', 'lost + failed publish']] },
+    { title: 'Messages', lines: [['ready', '#cbd5e1', 'ready'], ['unacked', '#f5b942', 'unacked'], ['reserved', '#a78bfa', 'reserved in workers'], ['scheduled', '#38bdf8', 'ETA held in workers'], ['getWaiting', '#c084fc', 'requests in get()']] },
+    { title: 'Per second', lines: [['published', '#4ea1ff', 'published'], ['completed', '#2dd4bf', 'success'], ['failed', '#fb7185', 'failure'], ['requeued', '#ff8a3d', 'requeued'], ['retried', '#38bdf8', 'retried'], ['revoked', '#94a3b8', 'revoked'], ['lost', '#ef4444', 'lost + failed publish'], ['resultLost', '#f97316', 'result lost'], ['getTimeout', '#c084fc', 'get() errors']] },
   ],
   headline(sim) {
     const c = sim.engine.counts;
@@ -571,6 +690,9 @@ export const stack = {
       ['apply_async errors', c.publishFailed || 0, c.publishFailed ? 'bad' : ''],
       ['lost', c.lost || 0, c.lost ? 'bad' : ''],
       ['duplicates', c.duplicates || 0, c.duplicates ? 'dup' : ''],
+      ['result keys', sim.redis.up ? sim.redis.keyCount : '-'],
+      ['in get()', sim.producers.reduce((a, x) => a + x.results.waiting.size, 0)],
+      ['results lost', c.resultLost || 0, c.resultLost ? 'bad' : ''],
       ['latency', `${avg.toFixed(1)}s`],
     ];
   },

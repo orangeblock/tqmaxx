@@ -44,6 +44,9 @@ src/
   celery/worker.js    Celery worker node: main process, reserved requests, prefork pool, acks, shutdowns
   celery/producer.js  Celery client (apply_async): protocol 2 message, countdown/expires
   celery/pool.js      kombu producer pool shared by producers and workers (Task.retry): lazy connections, publish retry, confirms
+  celery/backend.js   Redis result backend: state writes with the retry policy, AsyncResult.get() over pub/sub
+  redis/server.js     Redis server: keys with TTLs, pub/sub, RDB/AOF persistence, crash/restart
+  redis/client.js     redis-py style connection: lazy connect, socket timeout
   stacks/celery-rabbitmq-redis.js   preset: wiring, defaults, knobs, scenarios, inspectors, charts
   view/flat.js        2D canvas: column layout, connections, frames in flight, picking, zoom/pan
   view/drawers.js     one drawer per component kind
@@ -52,7 +55,7 @@ src/
 tests/                node --test, headless, no dependencies
 ```
 
-Later phases add `redis/` (result backend, later the broker), and more drawers.
+Phase 10 adds Redis as a broker.
 
 Contracts:
 
@@ -115,11 +118,14 @@ Each phase ends with something that works in the browser, headless tests for the
 - Classic queues only. Quorum queues and native delayed delivery move to phase 7.
 - Not modelled: `retry_kwargs`, `throw=False`, `Reject`/`Ignore`, revoking by id (`revoke`), what happens when the retry publish itself fails beyond marking the task FAILURE.
 
-### Phase 5: Redis result backend
-- `celery-task-meta-<id>` keys; states PENDING / STARTED (`track_started`) / RETRY / SUCCESS / FAILURE.
-- `result_expires` TTL and `ignore_result`.
-- Caller `AsyncResult.get()` waiting via pub/sub.
-- Backend outage: the task succeeds but storing its result fails.
+### Phase 5: Redis result backend (done; see semantics.md for what is modelled)
+- `celery-task-meta-<id>` keys; states STARTED (`task_track_started`) / RETRY / SUCCESS / FAILURE / REVOKED; PENDING is never stored.
+- `result_expires` as a key TTL, `task_ignore_result`, `task_store_errors_even_if_ignored`.
+- Caller `AsyncResult.get()`: subscribe, then read the key; resubscribe after a lost connection (A20).
+- Backend outages: retry policy 20 x 1 s (A21), lost states (A22), partition and `redis_socket_timeout` (A24); Redis RDB/AOF persistence.
+- Scenarios: results, result expired, Redis restart, Redis down long, Redis partition, ignore_result.
+- Links to Redis have their own latency setting (0.1 s), since the AMQP latency is exaggerated to make frames visible.
+- Not modelled: `result_backend_always_retry`, `result_extended`, `AsyncResult.forget`, Redis `maxmemory` eviction (phase 8).
 
 ### Phase 6: Routing and multiple queues
 - `task_routes`; direct, topic and fanout exchanges.

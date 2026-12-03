@@ -2,7 +2,8 @@
 
 import { C } from './flat.js';
 
-const MSG = { ready: '#cbd5e1', unacked: '#f5b942', processing: '#4ade80', reserved: '#a78bfa', eta: '#38bdf8' };
+const MSG = { ready: '#cbd5e1', unacked: '#f5b942', processing: '#4ade80', reserved: '#a78bfa', eta: '#38bdf8', storing: '#f97316', waiting: '#c084fc' };
+export const STATE_COLOR = { STARTED: '#facc15', RETRY: '#38bdf8', SUCCESS: '#2dd4bf', FAILURE: '#fb7185', REVOKED: '#94a3b8' };
 
 // Persistent = filled, transient = hollow, redelivered = amber ring, not yet on disk = faded.
 function msgToken(v, x, y, size, msg, color) {
@@ -53,10 +54,24 @@ function producer(v, p, r) {
     p.waiting.slice(0, per - 2).forEach((c, i) => v.token(r.x + 62 + i * 10, yy, 7, C.bad, c.job, { hollow: true }));
     yy += 14;
   }
+  // requests blocked in AsyncResult.get(); hollow = still PENDING
+  const gw = [...p.results.waiting.values()];
+  if (gw.length && yy < r.y + r.h - 20) {
+    v.mono(`get() ${gw.length}`, r.x + 10, yy + 4, MSG.waiting, 9);
+    gw.slice(0, per - 2).forEach((w, i) => v.token(r.x + 62 + i * 10, yy, 7, MSG.waiting, w.job, { hollow: w.state === 'PENDING' }));
+    yy += 14;
+  }
   const s = p.stats;
-  if (yy < r.y + r.h - 6) v.mono(`calls ${s.calls} · retries ${s.retries}`, r.x + 10, yy + 4, C.muted, 9);
-  if (yy + 14 < r.y + r.h - 6) v.mono(`OperationalError ${s.errors}`, r.x + 10, yy + 18, s.errors ? C.bad : C.faint, 9);
-  if (yy + 28 < r.y + r.h - 6) v.mono(`confirm_publish ${p.sim.cfg.confirms ? 'on' : 'off'}`, r.x + 10, yy + 32, C.faint, 9);
+  const g2 = p.results.stats;
+  const lines = [
+    [`calls ${s.calls} · retries ${s.retries}`, C.muted],
+    [`OperationalError ${s.errors}`, s.errors ? C.bad : C.faint],
+    ...(g2.calls ? [[`get() ok ${g2.ok} · errors ${g2.timeouts + g2.errors}`, g2.timeouts + g2.errors ? C.bad : C.faint]] : []),
+    [`confirm_publish ${p.sim.cfg.confirms ? 'on' : 'off'}`, C.faint],
+  ];
+  lines.forEach(([t, color], i) => {
+    if (yy + 14 * i < r.y + r.h - 6) v.mono(t, r.x + 10, yy + 4 + 14 * i, color, 9);
+  });
 }
 
 function worker(v, w, r, sim) {
@@ -67,7 +82,7 @@ function worker(v, w, r, sim) {
   v.mono(w.status(), r.x + 70, r.y + 17, statusColor(w), 10);
   v.mono(`prefetch ${w.prefetchCount || '∞'} = ${sim.cfg.prefetchMultiplier}×${w.concurrency}${w.scheduled.length ? `+${w.scheduled.length}` : ''}`, r.x + r.w - 10, r.y + 17, w.scheduled.length ? MSG.eta : C.muted, 9, 'right');
   const s = w.stats;
-  v.mono(`${w.acksLate ? 'late' : 'early'} ack${w.slowFactor > 1 ? ` · slow x${w.slowFactor}` : ''} · ok ${s.succeeded} · fail ${s.failed}${s.retried ? ` · retry ${s.retried}` : ''}${s.revoked ? ` · revoked ${s.revoked}` : ''}${s.workerLost ? ` · lost proc ${s.workerLost}` : ''}`, r.x + 10, r.y + 31, C.faint, 9);
+  v.mono(`${w.acksLate ? 'late' : 'early'} ack${w.slowFactor > 1 ? ` · slow x${w.slowFactor}` : ''} · ok ${s.succeeded} · fail ${s.failed}${s.retried ? ` · retry ${s.retried}` : ''}${s.revoked ? ` · revoked ${s.revoked}` : ''}${s.workerLost ? ` · lost proc ${s.workerLost}` : ''}${s.resultLost ? ` · state lost ${s.resultLost}` : ''}`, r.x + 10, r.y + 31, C.faint, 9);
 
   // prefork pool: one cell per child process
   const top = r.y + 38;
@@ -85,7 +100,11 @@ function worker(v, w, r, sim) {
     g.strokeRect(cell.x, cell.y, cell.w, cell.h);
     g.setLineDash([]);
     const t = child.task;
-    if (t) {
+    if (t?.phase === 'storing') {
+      // waiting for Redis to confirm the state write
+      v.token(cell.x + cell.w / 2, cell.y + cell.h / 2 - 5, 9, MSG.storing, t.req.msg.job, { hollow: true });
+      if (ch > 30) v.mono('write', cell.x + cell.w / 2, cell.y + 9, MSG.storing, 7, 'center');
+    } else if (t) {
       const job = t.req.msg.job;
       const color = job.executions > 1 || job.completions > 0 ? C.dup : MSG.processing;
       v.token(cell.x + cell.w / 2, cell.y + cell.h / 2 - 5, 9, color, job);
@@ -218,4 +237,38 @@ function rabbitmq(v, b, r, sim) {
   }
 }
 
-export const DRAWERS = { producer, worker, downstream, rabbitmq };
+// Result keys as tokens coloured by state, oldest first; a key fades in the last 20% of its TTL.
+function redis(v, rd, r, sim) {
+  const down = !rd.up;
+  v.box(r, C.panel, down || rd.partitioned ? C.bad : C.line, 10);
+  v.text(`Redis  ${rd.name}`, r.x + 14, r.y + 22, down ? C.bad : C.text, 14, 700);
+  v.mono(`8.x · result backend${rd.partitioned ? ' · UNREACHABLE' : ''}`, r.x + r.w - 14, r.y + 22, rd.partitioned ? C.bad : C.muted, 10, 'right');
+  const c = sim.cfg;
+  const persist = { rdb: `${rd.stats.saves ? `RDB saved ${(sim.time - rd.lastSave).toFixed(0)}s ago` : 'no RDB snapshot yet'}, ${rd.dirty} unsaved`, aof: 'AOF everysec', none: 'no persistence' }[c.redisPersistence];
+  v.mono(`keys ${rd.keyCount} · ttl ${c.resultExpires ? `${c.resultExpires}s` : 'none'} · channels ${rd.channels.size}`, r.x + 14, r.y + 38, C.faint, 9);
+  v.mono(persist, r.x + r.w - 14, r.y + 38, c.redisPersistence === 'rdb' && rd.dirty ? C.warn : C.faint, 9, 'right');
+
+  const box = { x: r.x + 14, y: r.y + 46, w: r.w - 28, h: r.h - 56 };
+  const cols = Math.max(1, Math.floor((box.w - 8) / 11));
+  const rows = Math.max(1, Math.floor((box.h - 8) / 11));
+  const entries = [...rd.data.values()].filter((e) => e.value?.job);
+  const shown = entries.slice(-cols * rows);
+  shown.forEach((e, i) => {
+    const left = e.expireAt == null ? Infinity : e.expireAt - sim.time;
+    const alpha = c.resultExpires > 0 ? Math.max(0.25, Math.min(1, left / (c.resultExpires * 0.2))) : 1;
+    v.token(box.x + 6 + (i % cols) * 11, box.y + 6 + Math.floor(i / cols) * 11, 8, STATE_COLOR[e.value.status] ?? C.muted, e.value.job, { alpha });
+  });
+  if (entries.length > shown.length) v.mono(`+${entries.length - shown.length} older`, box.x + box.w, r.y + r.h - 6, C.faint, 9, 'right');
+  if (!entries.length && !down) v.mono(c.ignoreResult ? 'task_ignore_result: no states written' : 'no result keys', box.x + box.w / 2, box.y + box.h / 2, C.faint, 10, 'center');
+
+  if (down) {
+    const g = v.g;
+    g.fillStyle = 'rgba(40,10,10,0.6)';
+    g.fillRect(r.x + 1, r.y + 28, r.w - 2, r.h - 29);
+    v.text('REDIS DOWN', r.x + r.w / 2, r.y + r.h / 2, C.bad, 22, 800, 'center');
+    const disk = c.redisPersistence === 'aof' ? rd.aof.size : c.redisPersistence === 'rdb' ? rd.snapshot.size : 0;
+    v.mono(`on disk: ${disk} key(s) will be loaded on restart`, r.x + r.w / 2, r.y + r.h / 2 + 18, C.text, 10, 'center');
+  }
+}
+
+export const DRAWERS = { producer, worker, downstream, rabbitmq, redis };

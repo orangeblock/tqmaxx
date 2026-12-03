@@ -15,6 +15,7 @@ export const C = {
 const FRAME_STYLE = {
   publish: ['#4ea1ff', 9], deliver: ['#f5b942', 9], ack: ['#4ade80', 7], reject: ['#ff8a3d', 7],
   confirm: ['#2dd4bf', 6], heartbeat: ['#64748b', 4], close: ['#ef4444', 8], consume: ['#a78bfa', 6], 'confirm.select': ['#a78bfa', 5],
+  cmd: ['#f97316', 7], reply: ['#fdba74', 5], message: ['#c084fc', 7],
 };
 
 export class FlatView {
@@ -41,7 +42,9 @@ export class FlatView {
     this.canvas.width = w * dpr;
     this.canvas.height = h * dpr;
     this.dpr = dpr;
-    this.fitScale = Math.min(w / W, (h - 30) / H);
+    // leave room for the colour legend, which wraps onto more rows in a narrow view
+    const legend = this.container.querySelector('#legend')?.offsetHeight ?? 16;
+    this.fitScale = Math.min(w / W, (h - legend - 14) / H);
     if (this.zoom === 1) this.fit();
   }
 
@@ -145,14 +148,15 @@ export class FlatView {
       const w = usable * col.w;
       const n = col.items.length;
       const gap = 14;
-      const maxH = col.items.length === 1 && col.items[0].kind === 'rabbitmq' ? H - 20 : 150;
-      const h = Math.min(maxH, (H - 20 - gap * (n - 1)) / Math.max(n, 1));
-      const total = n * h + (n - 1) * gap;
+      const free = H - 20 - gap * (n - 1);
+      // split: fixed shares of the column height; otherwise equal rows of at most 150
+      const hs = col.items.map((_, i) => (col.split ? free * col.split[i] : Math.min(150, free / Math.max(n, 1))));
+      const total = hs.reduce((a, b) => a + b, 0) + (n - 1) * gap;
       let y = (H - total) / 2;
-      for (const item of col.items) {
-        rects.set(item, { x, y, w, h });
-        y += h + gap;
-      }
+      col.items.forEach((item, i) => {
+        rects.set(item, { x, y, w, h: hs[i] });
+        y += hs[i] + gap;
+      });
       x += w + GUTTER;
     }
     return rects;

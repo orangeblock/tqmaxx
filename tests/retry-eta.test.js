@@ -80,6 +80,7 @@ test('A16: expiry is checked again just before a reserved task starts', () => {
   const ch = w.children[0];
   ch.task.timer.cancel();
   w.complete(ch);
+  run(sim, 1); // the process writes SUCCESS to the result backend before taking the next task
   assert.equal(busy.fate, 'SUCCESS');
   assert.equal(waiting.fate, 'REVOKED');
   assert.equal(waiting.executions || 0, 0);

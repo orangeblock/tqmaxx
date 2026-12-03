@@ -227,6 +227,7 @@ export class UI {
         ['Times processed', j.executions || 0],
         ['Times succeeded', j.completions > 1 ? `<b class="dup">${j.completions}</b>` : j.completions],
         ['Age', `${(this.sim.time - j.createdAt).toFixed(1)}s`],
+        ...(this.stack.jobRows?.(this.sim, j) ?? []),
       ]);
       html += '<h4>History</h4><ol class="hist">' + j.history.map((h) => `<li><time>${h.t.toFixed(1)}</time>${esc(h.msg)}</li>`).join('') + '</ol>';
     } else {
