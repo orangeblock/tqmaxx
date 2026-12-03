@@ -51,6 +51,45 @@ export class UI {
     });
   }
 
+  // Legend buttons toggle series; when any are selected only those lines are drawn.
+  buildCharts() {
+    const root = $('#charts');
+    root.innerHTML = '';
+    this.charts = this.stack.charts.map((ch) => {
+      const el = document.createElement('div');
+      el.className = 'chart';
+      el.innerHTML = `<div class="chart-legend"><span>${esc(ch.title)}</span>${ch.lines
+        .map(([key, color, name]) => `<button class="series" data-key="${key}" style="--c:${color}" title="Show only selected series">${esc(name)}</button>`)
+        .join('')}</div><div class="chart-plot"><canvas></canvas></div>`;
+      root.appendChild(el);
+      const chart = { def: ch, canvas: el.querySelector('canvas'), sel: new Set() };
+      const legend = el.querySelector('.chart-legend');
+      // a vertical mouse wheel scrolls the legend sideways
+      legend.addEventListener('wheel', (e) => {
+        if (Math.abs(e.deltaY) <= Math.abs(e.deltaX) || legend.scrollWidth <= legend.clientWidth) return;
+        e.preventDefault();
+        legend.scrollLeft += e.deltaY;
+      }, { passive: false });
+      const buttons = [...el.querySelectorAll('.series')];
+      for (const b of buttons) {
+        b.onclick = () => {
+          const k = b.dataset.key;
+          chart.sel.has(k) ? chart.sel.delete(k) : chart.sel.add(k);
+          for (const x of buttons) {
+            x.classList.toggle('on', chart.sel.has(x.dataset.key));
+            x.classList.toggle('off', chart.sel.size > 0 && !chart.sel.has(x.dataset.key));
+          }
+          this.drawCharts();
+        };
+      }
+      return chart;
+    });
+  }
+
+  drawCharts() {
+    for (const c of this.charts) drawChart(c.canvas, this.sim.series, c.def.lines, c.sel);
+  }
+
   stackLoaded() {
     const st = this.stack;
     $('#stack-name').textContent = st.name;
@@ -66,6 +105,7 @@ export class UI {
       el.appendChild(b);
     }
     this.buildKnobs();
+    this.buildCharts();
   }
 
   scenarioLoaded(sc) {
@@ -220,31 +260,22 @@ export class UI {
       .map(([k, v, cls = '']) => `<div class="stat ${cls}"><b>${v}</b><span>${k}</span></div>`).join('');
     this.syncKnobs();
     this.refreshInspector();
-    const canvases = document.querySelectorAll('footer canvas');
-    this.stack.charts.forEach((ch, i) => canvases[i] && drawChart(canvases[i], this.sim.series, ch));
+    this.drawCharts();
   }
 }
 
-function drawChart(canvas, series, { title, lines }) {
+function drawChart(canvas, series, lines, sel) {
   const dpr = devicePixelRatio;
   const W = canvas.clientWidth, H = canvas.clientHeight;
-  if (canvas.width !== W * dpr) { canvas.width = W * dpr; canvas.height = H * dpr; }
+  if (canvas.width !== W * dpr || canvas.height !== H * dpr) { canvas.width = W * dpr; canvas.height = H * dpr; }
   const g = canvas.getContext('2d');
   g.setTransform(dpr, 0, 0, dpr, 0, 0);
   g.clearRect(0, 0, W, H);
-  const pad = { l: 30, r: 8, t: 20, b: 14 };
-  const max = Math.max(4, ...series.flatMap((p) => lines.map(([k]) => p[k])));
+  const pad = { l: 30, r: 8, t: 6, b: 6 };
+  const shown = sel.size ? lines.filter(([k]) => sel.has(k)) : lines;
+  const max = Math.max(4, ...series.flatMap((p) => shown.map(([k]) => p[k])));
   g.font = '10px ui-monospace, monospace';
   g.fillStyle = '#8b95a7';
-  g.fillText(title, pad.l, 12);
-  let lx = pad.l + g.measureText(title).width + 12;
-  for (const [, color, name] of lines) {
-    g.fillStyle = color;
-    g.fillRect(lx, 6, 8, 3);
-    g.fillStyle = '#8b95a7';
-    g.fillText(name, lx + 11, 12);
-    lx += g.measureText(name).width + 22;
-  }
   g.strokeStyle = '#262c38';
   g.beginPath();
   for (const f of [0, 0.5, 1]) {
@@ -258,7 +289,7 @@ function drawChart(canvas, series, { title, lines }) {
   const t0 = series[0].t, t1 = series.at(-1).t;
   const x = (t) => pad.l + ((t - t0) / Math.max(1, t1 - t0)) * (W - pad.l - pad.r);
   const y = (v) => pad.t + (H - pad.t - pad.b) * (1 - v / max);
-  for (const [k, color] of lines) {
+  for (const [k, color] of shown) {
     g.strokeStyle = color;
     g.lineWidth = 1.5;
     g.beginPath();
