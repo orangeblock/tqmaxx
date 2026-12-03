@@ -1,5 +1,6 @@
-// Plain AMQP 0-9-1 publisher and consumer apps. They stand in for the Celery producer
-// and worker until phases 2-3 replace them with Celery's documented behaviour.
+// Plain AMQP 0-9-1 publisher and consumer apps. The publisher stands in for the Celery
+// producer until phase 3. The consumer is no longer in the stack (phase 2 replaced it with
+// the Celery worker); tests use it to exercise raw AMQP semantics such as auto-ack.
 
 import { AmqpClient } from '../amqp/client.js';
 
@@ -22,6 +23,7 @@ export class Publisher extends AmqpClient {
   produce(dt) {
     if (this.process !== 'running') return;
     const pubs = this.sim.publishers.length;
+    if (!pubs) return;
     this.acc += ((this.sim.cfg.publishRate * this.sim.rateMultiplier) / pubs) * dt * (0.4 + this.engine.random() * 1.2);
     while (this.acc >= 1) {
       this.acc -= 1;
@@ -41,7 +43,7 @@ export class Publisher extends AmqpClient {
       engine.jobLog(job, 'Publish FAILED: no connection (app sees an error)');
       return;
     }
-    job.poison = engine.chance(this.sim.cfg.poisonRate);
+    job.poison = engine.chance(this.sim.cfg.poisonRate) ? this.sim.cfg.poisonKind : null;
     const msg = { id: job.id, job, persistent: this.sim.cfg.persistent };
     const seq = ++this.seq;
     this.stats.sent++;
@@ -199,7 +201,7 @@ export class Consumer extends AmqpClient {
     this.conn?.close('client', { reason: 'graceful shutdown' });
     if (this.autoAck) for (const d of this.buffer) this.engine.lose(d.msg.job, `${this.name} exited holding an auto-acked message`);
     this.buffer = [];
-    this.sim.removeConsumer(this);
+    this.sim.removeConsumer?.(this);
   }
 }
 

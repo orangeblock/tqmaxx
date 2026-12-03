@@ -40,21 +40,23 @@ src/
   core/sim.js         builds a sim from a stack preset + scenario; metrics sampler
   amqp/client.js      shared AMQP 0-9-1 client process: heartbeats, reconnect, kill / host loss
   rabbitmq/node.js    broker node: default exchange, durable classic queue, prefetch, acks, crash/recovery
-  rabbitmq/clients.js plain AMQP publisher + consumer (replaced by Celery in phases 2-3)
+  rabbitmq/clients.js plain AMQP publisher (replaced by Celery in phase 3); plain consumer kept as a test fixture
+  celery/worker.js    Celery worker node: main process, reserved requests, prefork pool, acks, shutdowns
   stacks/celery-rabbitmq-redis.js   preset: wiring, defaults, knobs, scenarios, inspectors, charts
-  view/flat.js        2D canvas: column layout, connections, frames in flight, picking
+  view/flat.js        2D canvas: column layout, connections, frames in flight, picking, zoom/pan
   view/drawers.js     one drawer per component kind
   refs.js             rule IDs -> doc URLs (mirrors docs/semantics.md)
   ui.js, main.js      panels and the frame loop
 tests/                node --test, headless, no dependencies
 ```
 
-Later phases add `celery/` (producer, worker, pool), `redis/` (result backend, later the broker), and more drawers.
+Later phases add the Celery producer, `redis/` (result backend, later the broker), and more drawers.
 
 Contracts:
 
 - **Components talk only through messages on `network` links.** No direct calls across process boundaries, so loss, latency and partitions apply everywhere automatically.
 - **Each component kind has a drawer** in `view/drawers.js`, and the stack preset gives the column layout. A new broker needs a new drawer but no change to the renderer. This replaced the earlier generic `describe()` idea because it is simpler.
+- **Drawers register clickable parts** (`v.hit(rect, ref)`), e.g. the queue, a connection row, a pool process. The stack's `inspect[ref.kind](sim, ref)` describes each one; it returns null when the part is gone.
 - **The broker interface is protocol-shaped, not RabbitMQ-shaped:** `publish`, `subscribe(queue, prefetch)`, `ack`, `nack/reject(requeue)`, `onDisconnect`. RabbitMQ and Redis implement it differently. A stack can only combine components whose declared capabilities match, e.g. `priorities`, `nativeDelay`, `confirms`.
 - **Seeded RNG** so a scenario replays identically, for teaching and for tests.
 
@@ -82,14 +84,17 @@ Each phase ends with something that works in the browser, headless tests for the
 - Implemented with plain AMQP publisher and consumer apps standing in for Celery. Failure modes: process kill (FIN), host lost (heartbeat detection), network partition, broker crash/restart.
 - Deferred: multiple channels per connection, and channel errors such as an unknown delivery tag. Nothing in phase 1 produces them.
 
-### Phase 2: Celery worker internals
+### Phase 2: Celery worker internals (done; see semantics.md for what is modelled)
 - Main process, consumer and **prefork pool** (concurrency, default = CPU count).
-- Prefetch multiplier; reserved vs active tasks; `-O fair`.
+- Prefetch multiplier; reserved vs active tasks. `-O fair` is not modelled: the current docs do not explain its effect (CEL-NOT-MODELLED).
 - Ack before execution vs `acks_late`, and `task_reject_on_worker_lost`.
 - **Child crash vs node crash** as separate actions.
 - Soft and hard time limits (a hard limit kills the child).
 - `worker_max_tasks_per_child`; warm vs cold shutdown.
 - Scenario: head-of-line blocking from prefetch with mixed long and short tasks.
+- Also done: connection loss (duplicates, `worker_cancel_long_running_tasks_on_connection_loss`), reconnect with `broker_connection_max_retries`.
+- Not modelled: soft shutdown, `task_acks_on_failure_or_timeout=False`, `worker_enable_prefetch_count_reduction`.
+- UI: zoom/pan on the canvas, collapsible side panels, and clickable sub-components (exchange, queue, connection rows, reserved area, pool processes).
 
 ### Phase 3: Celery producer
 - `apply_async`: message protocol v2 headers (id, task, retries, eta, expires, root/parent ids).

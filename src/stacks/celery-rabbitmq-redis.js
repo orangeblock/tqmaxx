@@ -1,25 +1,33 @@
 // Stack preset: Celery 5.7 + RabbitMQ 4.4 + Redis 8 (see docs/PLAN.md).
-// Phase 1 implements the RabbitMQ node with plain AMQP clients standing in for the
-// Celery producer and worker. The Redis result backend arrives in phase 5.
+// Phase 2: RabbitMQ node + Celery workers. A plain AMQP publisher stands in for the
+// Celery producer until phase 3; the Redis result backend arrives in phase 5.
 
 import { RabbitNode } from '../rabbitmq/node.js';
-import { Publisher, Consumer, Downstream } from '../rabbitmq/clients.js';
+import { Publisher, Downstream } from '../rabbitmq/clients.js';
+import { CeleryWorker } from '../celery/worker.js';
 import { rate } from '../core/sim.js';
 
 const defaults = {
   publisherCount: 2,
-  publishRate: 2, // tasks/s across all publishers
+  publishRate: 2.5,
   persistent: true,
   confirms: true,
   poisonRate: 0,
-  consumerCount: 3,
-  prefetch: 5,
-  ackMode: 'manual',
-  onError: 'requeue',
+  poisonKind: 'raise',
+  heartbeat: 60, // ref: RMQ-HEARTBEAT, A9
+  reconnectInterval: 5,
+  workerCount: 2,
+  concurrency: 2, // ref: CEL-CONCURRENCY (defaults to CPU count; a 2-core machine here)
+  prefetchMultiplier: 4, // ref: CEL-PREFETCH
+  acksLate: false, // ref: CEL-ACK-EARLY
+  rejectOnWorkerLost: false, // ref: CEL-WORKER-LOST
+  cancelOnConnLoss: false, // ref: CEL-CONN-LOSS
+  softTimeLimit: 0,
+  hardTimeLimit: 0,
+  maxTasksPerChild: 0,
+  maxConnRetries: 100, // ref: CEL-RECONNECT
   taskTime: 0.8,
   taskErrorRate: 0.02,
-  heartbeat: 60, // ref: RMQ-HEARTBEAT (server default)
-  reconnectInterval: 5,
   restartDelay: 10,
   latency: 0.35,
   downstreamLatency: 0.2,
@@ -31,27 +39,34 @@ function build(sim) {
   sim.broker = new RabbitNode(sim);
   sim.downstream = new Downstream(sim);
   sim.publishers = [];
-  sim.consumers = [];
-  let pubN = 0, conN = 0;
+  sim.workers = [];
+  let pubN = 0, wN = 0;
 
+  sim.find = (id) => [sim.broker, sim.downstream, ...sim.publishers, ...sim.workers].find((x) => x.id === id);
   sim.addPublisher = () => {
     const p = new Publisher(sim, `publisher-${++pubN}`);
     sim.publishers.push(p);
     p.connect();
   };
-  sim.addConsumer = () => {
-    const w = new Consumer(sim, `consumer-${++conN}`);
-    sim.consumers.push(w);
+  sim.addWorker = () => {
+    const w = new CeleryWorker(sim, `worker-${++wN}`);
+    sim.workers.push(w);
     w.connect();
   };
-  sim.removeConsumer = (w) => {
-    sim.consumers = sim.consumers.filter((x) => x !== w);
+  sim.removeWorker = (w) => {
+    sim.workers = sim.workers.filter((x) => x !== w);
     sim.engine.log('info', `${w.name} exited`);
   };
-  sim.setConsumerCount = (n) => {
-    const active = sim.consumers.filter((w) => !w.draining);
-    for (let i = active.length; i < n; i++) sim.addConsumer();
-    active.slice(n).forEach((w) => w.drain());
+  sim.setWorkerCount = (n) => {
+    const active = sim.workers.filter((w) => !w.shutdown);
+    for (let i = active.length; i < n; i++) sim.addWorker();
+    active.slice(n).forEach((w) => w.warmShutdown());
+  };
+  // Settings such as concurrency and prefetch only apply to a freshly started worker.
+  sim.rollingRestart = () => {
+    const active = sim.workers.filter((w) => !w.shutdown);
+    active.forEach((w) => w.warmShutdown());
+    active.forEach(() => sim.addWorker());
   };
   sim.setPublisherCount = (n) => {
     for (let i = sim.publishers.length; i < n; i++) sim.addPublisher();
@@ -72,62 +87,102 @@ function build(sim) {
   };
 
   for (let i = 0; i < c.publisherCount; i++) sim.addPublisher();
-  for (let i = 0; i < c.consumerCount; i++) sim.addConsumer();
+  for (let i = 0; i < c.workerCount; i++) sim.addWorker();
 }
 
 const at = (sim, t, fn) => sim.engine.after(t, fn);
+const w = (sim, i) => sim.workers[i];
 
 const scenarios = [
   {
     id: 'steady',
     name: 'Steady state',
-    watch: 'Two publishers send persistent messages through the default exchange into the durable queue "tasks". The broker pushes them round-robin to three consumers, each holding up to 5 unacked messages (prefetch). A consumer acks after processing, and the broker deletes the message. Watch the heartbeat dots on each connection.',
-    refs: ['AMQP-DEFAULT-EXCHANGE', 'RMQ-ROUND-ROBIN', 'RMQ-PREFETCH', 'RMQ-ACK-MODES', 'RMQ-HEARTBEAT'],
+    watch: 'Two Celery workers, each with a prefork pool of 2 processes. Each worker prefetches 4 x 2 = 8 messages (worker_prefetch_multiplier x concurrency); these sit "reserved" in the main process until a pool process is free. With default settings a message is acked just before its task starts, so the broker\'s unacked count covers only reserved tasks.',
+    refs: ['CEL-CONCURRENCY', 'CEL-PREFETCH', 'CEL-RESERVED', 'CEL-ACK-EARLY', 'RMQ-ROUND-ROBIN'],
   },
   {
-    id: 'kill-manual',
-    name: 'Consumer killed (manual ack)',
-    watch: 'consumer-1 is killed at t=8s. The kernel closes its socket, so the broker learns at once and requeues every unacked delivery, both the one being processed and the prefetched ones. They return to their original queue position with redelivered=true and go to the other consumers. Nothing is lost; the interrupted message is processed again.',
-    cfg: { restartDelay: 15 },
-    refs: ['OS-EXIT-CLOSES-FDS', 'RMQ-AUTO-REQUEUE', 'RMQ-REQUEUE-POSITION'],
-    setup: (sim) => at(sim, 8, () => sim.consumers[0]?.kill()),
+    id: 'kill-early',
+    name: 'Worker killed (default early ack)',
+    watch: 'worker-1 gets kill -9 at t=8s. Its executing tasks were already acked, so they are lost. Its reserved tasks were never acked, so the broker requeues them as soon as the socket closes. Celery\'s docs: executing tasks are lost unless they use acks_late.',
+    cfg: { taskTime: 2, publishRate: 1.5, restartDelay: 15 },
+    refs: ['CEL-KILL', 'CEL-ACK-EARLY', 'RMQ-AUTO-REQUEUE', 'OS-EXIT-CLOSES-FDS'],
+    setup: (sim) => at(sim, 8, () => w(sim, 0)?.kill()),
   },
   {
-    id: 'kill-auto',
-    name: 'Consumer killed (auto ack)',
-    watch: 'Consumers use automatic acknowledgement. Prefetch does not limit auto-ack deliveries, so during the spike (t=3s) the broker pushes the backlog straight into consumer memory. When consumer-1 is killed at t=10s, everything it held is gone. The broker forgot those messages the moment it sent them.',
-    cfg: { ackMode: 'auto', restartDelay: 15 },
-    refs: ['RMQ-ACK-MODES', 'RMQ-AUTOACK-NO-PREFETCH'],
+    id: 'kill-late',
+    name: 'Worker killed (acks_late)',
+    watch: 'Same kill with task_acks_late=True. Executing tasks are still unacked, so the broker requeues them along with the reserved ones, and another worker runs them again. Nothing is lost, but interrupted tasks run twice, so they must be idempotent.',
+    cfg: { taskTime: 2, publishRate: 1.5, restartDelay: 15, acksLate: true },
+    refs: ['CEL-ACK-LATE', 'CEL-KILL', 'RMQ-AUTO-REQUEUE'],
+    setup: (sim) => at(sim, 8, () => w(sim, 0)?.kill()),
+  },
+  {
+    id: 'oom',
+    name: 'OOM-killed pool process',
+    watch: '5% of tasks use so much memory that the kernel kills their pool process. The worker replaces the process and marks the task FAILURE (WorkerLostError). The message is acknowledged even with acks_late, so the task never runs again. Click a pool process inside a worker to kill it by hand.',
+    cfg: { poisonRate: 0.05, poisonKind: 'oom', acksLate: true },
+    refs: ['CEL-WORKER-LOST', 'CEL-ACK-LATE'],
+  },
+  {
+    id: 'oom-loop',
+    name: 'OOM + reject_on_worker_lost loop',
+    watch: 'Same memory hogs, now with task_reject_on_worker_lost=True. Each killed task is requeued instead of acked, lands on another process, kills it too, and is requeued again: the message loop the docs warn about. Classic queues have no delivery limit to stop it.',
+    cfg: { poisonRate: 0.05, poisonKind: 'oom', acksLate: true, rejectOnWorkerLost: true },
+    refs: ['CEL-WORKER-LOST', 'RMQ-REQUEUE-POSITION'],
+  },
+  {
+    id: 'hol',
+    name: 'Prefetch: tasks stuck behind a slow worker',
+    watch: 'worker-1 is 10x slower (say, a noisy neighbour). It still reserves 8 messages, which wait behind its slow processes while worker-2 goes idle once the queue is empty. Fix from the optimizing guide: task_acks_late=True with worker_prefetch_multiplier=1 reserves only one task per process. Change both, then press "Restart workers" to apply.',
+    cfg: { publishRate: 2 },
+    refs: ['CEL-PREFETCH', 'CEL-RESERVED', 'CEL-ACK-LATE'],
+    setup: (sim) => { w(sim, 0).slowFactor = 10; },
+  },
+  {
+    id: 'partition',
+    name: 'Network partition (acks_late) -> duplicates',
+    watch: 'worker-1 loses its network to the broker at t=8s for 20s, with acks_late on. Its tasks keep running but cannot ack: when the connection drops (10s heartbeat timeout here), the channel is gone and the broker redelivers them to worker-2, so they run twice, sometimes in parallel. Turn on worker_cancel_long_running_tasks_on_connection_loss (default in Celery 6.0) to kill them instead.',
+    cfg: { heartbeat: 10, acksLate: true, taskTime: 3, publishRate: 1 },
+    refs: ['CEL-CONN-LOSS', 'RMQ-HEARTBEAT', 'RMQ-AUTO-REQUEUE', 'A3'],
     setup: (sim) => {
-      at(sim, 3, () => sim.spike(3, 10));
-      at(sim, 10, () => sim.consumers[0]?.kill());
+      at(sim, 8, () => w(sim, 0)?.setPartitioned(true));
+      at(sim, 28, () => w(sim, 0)?.setPartitioned(false));
     },
   },
   {
     id: 'host-lost',
-    name: 'Consumer host lost',
-    watch: 'consumer-1\'s machine loses power at t=8s. No FIN is sent, so the broker cannot tell yet: its deliveries stay unacked and stuck. After 10s without any traffic (two missed heartbeats at the 10s timeout used here) the broker closes the connection and requeues them. With the 60s server default the wait is 6x longer; with heartbeats disabled the OS would take about 11 minutes.',
+    name: 'Worker host lost',
+    watch: 'worker-1\'s machine loses power at t=8s. No FIN is sent, so its reserved messages stay unacked at the broker until 10s pass without any traffic (two missed heartbeats). With the server default of 60s the wait is six times longer.',
     cfg: { heartbeat: 10, restartDelay: 30 },
-    refs: ['RMQ-HEARTBEAT', 'RMQ-HEARTBEAT-DISABLED', 'RMQ-AUTO-REQUEUE'],
-    setup: (sim) => at(sim, 8, () => sim.consumers[0]?.crashHost()),
+    refs: ['RMQ-HEARTBEAT', 'RMQ-HEARTBEAT-DISABLED', 'CEL-HEARTBEAT', 'A9'],
+    setup: (sim) => at(sim, 8, () => w(sim, 0)?.crashHost()),
   },
   {
-    id: 'partition',
-    name: 'Network partition -> duplicates',
-    watch: 'consumer-1 is cut off from the broker at t=8s for 20s, but the process keeps running. It finishes the messages it already has, and its acks sit in the stalled TCP stream. After the 10s heartbeat timeout both sides close the connection. The broker requeues the "unacked" messages, other consumers process them again, and the stalled acks are discarded when the partition heals. The result is duplicate processing (magenta). AMQP gives at-least-once delivery, so handlers must be idempotent.',
-    cfg: { heartbeat: 10, taskTime: 1.5 },
-    refs: ['RMQ-HEARTBEAT', 'RMQ-AUTO-REQUEUE', 'A5'],
+    id: 'time-limit',
+    name: 'Hard time limit vs slow downstream',
+    watch: 'At t=6s the downstream API slows to 6s per call, but task_time_limit is 5s. Each task hits the hard limit, its pool process is killed and replaced (respawn churn), and the task ends in FAILURE. The soft limit (4s) would raise first if set below the hard one: set it to see SoftTimeLimitExceeded instead.',
+    cfg: { hardTimeLimit: 5 },
+    refs: ['CEL-TIME-LIMITS', 'CEL-ACK-ON-FAILURE', 'A8'],
+    setup: (sim) => at(sim, 6, () => { sim.cfg.downstreamLatency = 6; sim.engine.log('warn', 'Downstream latency now 6s'); }),
+  },
+  {
+    id: 'shutdown',
+    name: 'Warm vs cold shutdown',
+    watch: 'At t=8s worker-1 gets TERM (warm shutdown): it stops starting tasks, finishes the executing ones, then exits; its reserved messages are requeued when the connection closes. At t=10s worker-2 gets QUIT (cold shutdown): executing tasks are stopped at once. With default early ack, those tasks are lost. Replacement workers start at t=16s.',
+    cfg: { taskTime: 3, publishRate: 1 },
+    refs: ['CEL-WARM-SHUTDOWN', 'CEL-COLD-SHUTDOWN', 'RMQ-AUTO-REQUEUE', 'A7'],
     setup: (sim) => {
-      at(sim, 8, () => sim.consumers[0]?.setPartitioned(true));
-      at(sim, 28, () => sim.consumers[0]?.setPartitioned(false));
+      at(sim, 8, () => w(sim, 0)?.warmShutdown());
+      at(sim, 10, () => sim.workers.find((x) => !x.shutdown)?.coldShutdown());
+      at(sim, 16, () => { sim.addWorker(); sim.addWorker(); });
     },
   },
   {
     id: 'broker-crash',
     name: 'Broker crash (persistent + confirms)',
-    watch: 'A backlog builds, then the node crashes at t=12s and restarts at t=22s. Persistent messages already flushed to disk survive in the durable queue. Messages accepted in the last flush window (~0.25s) are lost, but they were never confirmed, so a careful publisher knows to resend them. While the node is down, publishes fail immediately.',
-    cfg: { publishRate: 4 },
-    refs: ['RMQ-DURABILITY', 'RMQ-CONFIRM-WHEN', 'RMQ-CONFIRM-GUARANTEE', 'RMQ-PUBLISH-WHEN-DOWN', 'A2'],
+    watch: 'A backlog builds, then the node crashes at t=12s and restarts at t=22s. Persistent messages already flushed to disk survive in the durable queue. Messages from the last flush window (~0.25s) are lost, but they were never confirmed, so a careful publisher knows to resend them. Workers retry the connection with growing waits.',
+    cfg: { publishRate: 5 },
+    refs: ['RMQ-DURABILITY', 'RMQ-CONFIRM-GUARANTEE', 'RMQ-PUBLISH-WHEN-DOWN', 'CEL-RECONNECT', 'A2', 'A10'],
     setup: (sim) => {
       at(sim, 12, () => sim.broker.crash());
       at(sim, 22, () => sim.broker.start());
@@ -136,8 +191,8 @@ const scenarios = [
   {
     id: 'broker-crash-transient',
     name: 'Broker crash (transient messages)',
-    watch: 'Same crash, but messages are published as transient (delivery_mode 1). The queue is durable, yet every queued message is discarded on restart. Queue durability and message persistence are separate settings.',
-    cfg: { publishRate: 4, persistent: false },
+    watch: 'Same crash with messages published as transient (delivery_mode 1). The queue is durable, yet every queued message is discarded on restart. Queue durability and message persistence are separate settings.',
+    cfg: { publishRate: 5, persistent: false },
     refs: ['RMQ-DURABILITY', 'RMQ-DELIVERY-MODE'],
     setup: (sim) => {
       at(sim, 12, () => sim.broker.crash());
@@ -145,118 +200,200 @@ const scenarios = [
     },
   },
   {
-    id: 'prefetch',
-    name: 'Prefetch hoarding',
-    watch: 'consumer-1 is 8x slower, but with prefetch 20 it is still handed a full share of messages, which wait in its buffer while the other consumers sit idle. Set prefetch to 1 (it applies when a consumer reconnects: use "Restart consumers") and the slow consumer only holds the message it is working on.',
-    cfg: { prefetch: 20, publishRate: 1.5 },
-    refs: ['RMQ-PREFETCH', 'RMQ-ROUND-ROBIN'],
-    setup: (sim) => { sim.consumers[0].slowFactor = 8; },
-  },
-  {
-    id: 'poison',
-    name: 'Poison messages requeue loop',
-    watch: '5% of messages always make the handler fail. The app rejects with requeue=true, so the broker puts each one back at its original position (near the head) and redelivers it immediately, forever, burning consumer time. Switch "on handler error" to reject without requeue and they are discarded instead (no dead-letter exchange yet). Quorum queues add a delivery limit (phase 7).',
-    cfg: { poisonRate: 0.05, taskErrorRate: 0 },
-    refs: ['RMQ-NACK', 'RMQ-REQUEUE-POSITION'],
-  },
-  {
     id: 'spike',
     name: 'Traffic spike',
-    watch: 'At t=5s traffic jumps x4 for 25s, beyond what three single-threaded consumers can handle. The backlog grows in the queue and drains after the spike. Try adding consumers during the spike.',
-    refs: ['RMQ-FIFO'],
-    setup: (sim) => at(sim, 5, () => sim.spike(4, 25)),
+    watch: 'At t=5s traffic jumps x3 for 25s, beyond the capacity of 4 pool processes. The backlog grows in the queue and drains afterwards. Try adding workers during the spike.',
+    refs: ['RMQ-FIFO', 'CEL-PREFETCH'],
+    setup: (sim) => at(sim, 5, () => sim.spike(3, 25)),
   },
 ];
 
 const knobs = [
-  { group: 'Publishers' },
+  { group: 'Publishers (stand-in for Celery producer)' },
   { label: 'Publishers', min: 0, max: 6, step: 1, get: (s) => s.publishers.length, set: (s, v) => s.setPublisherCount(v) },
   { key: 'publishRate', label: 'Publish rate (msg/s)', min: 0, max: 20, step: 0.5 },
-  { key: 'persistent', label: 'Persistent messages (delivery_mode 2)', bool: true, ref: 'RMQ-DELIVERY-MODE' },
+  { key: 'persistent', label: 'Persistent messages', bool: true, ref: 'RMQ-DELIVERY-MODE' },
   { key: 'confirms', label: 'Publisher confirms (on reconnect)', bool: true, ref: 'RMQ-CONFIRM-WHEN' },
-  { key: 'poisonRate', label: 'Poison message rate', min: 0, max: 0.5, step: 0.01, pct: true },
-  { group: 'Broker' },
+  { key: 'poisonRate', label: 'Poison task rate', min: 0, max: 0.5, step: 0.01, pct: true },
+  { key: 'poisonKind', label: 'Poison task', options: [['raise', 'raises an exception'], ['oom', 'gets OOM-killed']] },
+  { group: 'RabbitMQ' },
   { key: 'heartbeat', label: 'Heartbeat timeout (s, 0 = off)', min: 0, max: 120, step: 1, ref: 'RMQ-HEARTBEAT' },
-  { group: 'Consumers' },
-  { label: 'Consumers', min: 0, max: 10, step: 1, get: (s) => s.consumers.filter((w) => !w.draining).length, set: (s, v) => s.setConsumerCount(v) },
-  { key: 'prefetch', label: 'Prefetch (0 = unlimited; on reconnect)', min: 0, max: 50, step: 1, ref: 'RMQ-PREFETCH' },
-  { key: 'ackMode', label: 'Ack mode (on reconnect)', options: [['manual', 'manual ack'], ['auto', 'automatic ack']], ref: 'RMQ-ACK-MODES' },
-  { key: 'onError', label: 'On handler error (app)', options: [['requeue', 'reject, requeue=true'], ['discard', 'reject, requeue=false'], ['ack', 'ack anyway']], ref: 'RMQ-NACK' },
-  { key: 'taskTime', label: 'Mean work time (s)', min: 0.1, max: 10, step: 0.1 },
-  { key: 'taskErrorRate', label: 'Handler error rate', min: 0, max: 1, step: 0.01, pct: true },
+  { group: 'Celery workers' },
+  { label: 'Workers', min: 0, max: 8, step: 1, get: (s) => s.workers.filter((x) => !x.shutdown).length, set: (s, v) => s.setWorkerCount(v) },
+  { key: 'concurrency', label: 'concurrency (on restart)', min: 1, max: 8, step: 1, ref: 'CEL-CONCURRENCY' },
+  { key: 'prefetchMultiplier', label: 'worker_prefetch_multiplier (on restart)', min: 0, max: 16, step: 1, ref: 'CEL-PREFETCH' },
+  { key: 'acksLate', label: 'task_acks_late (on restart)', bool: true, ref: 'CEL-ACK-LATE' },
+  { key: 'rejectOnWorkerLost', label: 'task_reject_on_worker_lost', bool: true, ref: 'CEL-WORKER-LOST' },
+  { key: 'cancelOnConnLoss', label: 'cancel long-running tasks on connection loss', bool: true, ref: 'CEL-CONN-LOSS' },
+  { key: 'softTimeLimit', label: 'task_soft_time_limit (s, 0 = none)', min: 0, max: 20, step: 0.5, ref: 'CEL-TIME-LIMITS' },
+  { key: 'hardTimeLimit', label: 'task_time_limit (s, 0 = none)', min: 0, max: 30, step: 0.5, ref: 'CEL-TIME-LIMITS' },
+  { key: 'maxTasksPerChild', label: 'worker_max_tasks_per_child (0 = none)', min: 0, max: 50, step: 1, ref: 'CEL-MAX-TASKS-PER-CHILD' },
+  { key: 'taskTime', label: 'Mean task work time (s)', min: 0.1, max: 10, step: 0.1 },
+  { key: 'taskErrorRate', label: 'Task error rate', min: 0, max: 1, step: 0.01, pct: true },
   { key: 'restartDelay', label: 'Supervisor restart delay (s, 0 = never)', min: 0, max: 60, step: 1 },
-  { key: 'reconnectInterval', label: 'Reconnect interval (s, app)', min: 1, max: 30, step: 1, ref: 'RMQ-CLIENT-RECOVERY' },
   { group: 'Environment' },
-  { key: 'latency', label: 'Network latency (s, visual)', min: 0.1, max: 2, step: 0.05, ref: 'A5' },
+  { key: 'latency', label: 'Network latency (s)', min: 0.1, max: 2, step: 0.05, ref: 'A5' },
   { key: 'downstreamLatency', label: 'Downstream latency (s)', min: 0, max: 10, step: 0.1 },
   { key: 'downstreamErrorRate', label: 'Downstream error rate', min: 0, max: 1, step: 0.01, pct: true },
+  { key: 'reconnectInterval', label: 'Publisher reconnect interval (s)', min: 1, max: 30, step: 1, ref: 'RMQ-CLIENT-RECOVERY' },
 ];
 
 const toggle = (on, a, b) => (on ? a : b);
+const connById = (sim, id) => sim.network.connections.find((c) => c.id === id);
 
+// Inspectors receive (sim, ref) and resolve what they show, so sub-parts work the same way.
 const inspect = {
-  rabbitmq: (b, sim) => {
+  rabbitmq: (sim) => {
+    const b = sim.broker;
     const q = b.queues.get('tasks');
     return {
       title: `RabbitMQ ${b.name}`,
-      explain: 'The broker node. Publishes arrive at the default exchange (a direct exchange named ""), which routes them to the queue whose name equals the routing key. The queue is durable and classic. Messages wait in "ready" until a consumer with free prefetch capacity gets one. They stay "unacked" until the consumer acks, and the broker requeues them if that consumer\'s connection closes first.',
-      refs: ['AMQP-DEFAULT-EXCHANGE', 'RMQ-DURABILITY', 'RMQ-PREFETCH', 'RMQ-AUTO-REQUEUE', 'RMQ-CONFIRM-WHEN', 'RMQ-CONSUMER-TIMEOUT', 'A4'],
+      explain: 'The broker node. Click the exchange, the queue or a connection row inside it for details.',
+      refs: ['RMQ-DURABILITY', 'RMQ-NODE-CRASH-CLOSES', 'RMQ-CONFIRM-WHEN', 'RMQ-CONSUMER-TIMEOUT', 'A4'],
       rows: [
         ['Status', b.up ? 'running' : '<b class="bad">DOWN</b>'],
         ['Version', '4.4 (modelled)'],
-        ['Queue', "tasks · durable · classic"],
+        ['Queues', 1],
         ['Ready', b.up ? q.ready.length : `${q.recovered.length} on disk`],
         ['Unacked', b.totalUnacked],
-        ['Consumers', q.consumers.length],
         ['Connections', b.conns.size],
         ['Awaiting disk flush', b.pendingFlush.length],
-        ['Published / delivered', `${b.stats.published} / ${b.stats.delivered}`],
-        ['Acked / requeued / discarded', `${b.stats.acked} / ${b.stats.requeued} / ${b.stats.discarded}`],
       ],
       actions: [['Crash node', () => b.crash()], ['Start node', () => b.start()]],
     };
   },
-  publisher: (p) => ({
-    title: p.name,
-    explain: 'An application process publishing with a plain AMQP client (phase 3 replaces this with Celery\'s apply_async). With confirms on, the broker acks each publish once it is safely queued; anything unconfirmed when the connection drops has an unknown fate.',
-    refs: ['RMQ-PUBLISH-WHEN-DOWN', 'RMQ-PUBLISH-INTERRUPTION', 'RMQ-CONFIRM-WHEN', 'RMQ-CLIENT-RECOVERY'],
-    rows: [
-      ['Status', p.status()],
-      ['Sent', p.stats.sent],
-      ['Failed (no connection)', p.stats.failed],
-      ['Confirmed', p.stats.confirmed],
-      ['Awaiting confirm', p.unconfirmed.size],
-      ['Unconfirmed at disconnect', p.stats.unconfirmedAtDisconnect],
-    ],
-    actions: [['Kill process', () => p.kill()], ['Host lost', () => p.crashHost()], [toggle(p.partitioned, 'Heal partition', 'Partition'), () => p.setPartitioned(!p.partitioned)]],
+  exchange: (sim) => ({
+    title: 'Default exchange ""',
+    explain: 'A direct exchange with an empty name, pre-declared by the broker. Every queue is bound to it with its own name as the routing key, so publishing with routing key "tasks" lands in queue "tasks". Unroutable messages are dropped unless published as mandatory. Phase 6 adds Celery\'s own "celery" exchange and routing.',
+    refs: ['AMQP-DEFAULT-EXCHANGE', 'AMQP-UNROUTABLE'],
+    rows: [['Type', 'direct'], ['Bindings', 'tasks → queue "tasks"'], ['Published', sim.broker.stats.published], ['Unroutable', sim.broker.stats.unroutable]],
   }),
-  consumer: (w, sim) => ({
-    title: w.name,
-    explain: 'A single-threaded consumer app (phase 2 replaces this with a Celery worker and its prefork pool). The broker pushes up to "prefetch" unacked messages into its buffer. It processes one at a time, calling the downstream API, then acks or rejects.',
-    refs: ['RMQ-PREFETCH', 'RMQ-ACK-MODES', 'RMQ-NACK', 'OS-EXIT-CLOSES-FDS', 'RMQ-HEARTBEAT', 'A3'],
-    rows: [
-      ['Status', w.status()],
-      ['Ack mode', w.autoAck ? 'automatic' : 'manual'],
-      ['Prefetch', sim.cfg.prefetch || 'unlimited'],
-      ['Buffered', w.buffer.length],
-      ['Processing', w.current ? `#${w.current.d.msg.job.id}` : 'idle'],
-      ['Succeeded / errors', `${w.stats.ok} / ${w.stats.errors}`],
-      ['Acks impossible (channel gone)', w.stats.ackFailed],
-    ],
-    jobs: [...(w.current ? [w.current.d] : []), ...w.buffer].map((d) => d.msg.job),
-    knobs: [['Slowdown factor', 'slowFactor', 1, 10, 0.5, (v) => `x${v}`]],
-    actions: [
-      ['Kill process', () => w.kill()],
-      ['Host lost', () => w.crashHost()],
-      [toggle(w.partitioned, 'Heal partition', 'Partition'), () => w.setPartitioned(!w.partitioned)],
-      ['Stop gracefully', () => w.drain()],
-    ],
-  }),
-  downstream: (d, sim) => ({
+  queue: (sim, ref) => {
+    const b = sim.broker;
+    const q = b.queues.get(ref.name);
+    const msgs = b.up ? q.ready : q.recovered;
+    return {
+      title: `Queue "${q.name}"`,
+      explain: 'A durable classic queue (FIFO). Messages wait here as "ready" until the broker delivers them to a consumer with free prefetch capacity. Requeued messages go back to their original position. Persistent messages survive a node restart; transient ones do not.',
+      refs: ['RMQ-FIFO', 'RMQ-DURABILITY', 'RMQ-NO-TRANSIENT-QUEUES', 'RMQ-REQUEUE-POSITION', 'RMQ-ROUND-ROBIN', 'RMQ-CONSUMER-TIMEOUT'],
+      rows: [
+        ['Type', 'classic · durable'],
+        ['Ready', msgs.length],
+        ['Persistent / transient', `${msgs.filter((m) => m.persistent).length} / ${msgs.filter((m) => !m.persistent).length}`],
+        ['Redelivered (ready)', msgs.filter((m) => m.redelivered).length],
+        ['Unacked', b.totalUnacked],
+        ['Consumers', q.consumers.map((c) => `${c.client.name} (prefetch ${c.prefetch || '∞'})`).join('<br>') || 'none'],
+        ['Delivered / acked', `${b.stats.delivered} / ${b.stats.acked}`],
+        ['Requeued / discarded', `${b.stats.requeued} / ${b.stats.discarded}`],
+      ],
+      jobs: msgs.slice(0, 20).map((m) => m.job),
+      actions: [],
+    };
+  },
+  connection: (sim, ref) => {
+    const conn = connById(sim, ref.conn);
+    if (!conn) return null;
+    const hb = sim.cfg.heartbeat;
+    const unacked = conn.chan ? [...conn.chan.unacked.entries()] : [];
+    return {
+      title: `Connection ${conn.client.name} ⇄ ${conn.server.name}`,
+      explain: 'One AMQP connection (TCP) with one channel. The broker tracks each side separately: after a partition or a lost host, each side only learns of the failure when heartbeats stop arriving. Unacked deliveries on this channel are requeued when the broker closes it.',
+      refs: ['RMQ-HEARTBEAT', 'RMQ-DELIVERY-TAGS', 'RMQ-AUTO-REQUEUE', 'RMQ-PREFETCH', 'A5'],
+      rows: [
+        ['Client side', conn.open.client ? 'open' : 'closed'],
+        ['Broker side', conn.open.server ? 'open' : 'closed'],
+        ['Network', conn.partitioned ? '<b class="bad">partitioned</b>' : conn.hostGone ? '<b class="bad">host gone</b>' : 'ok'],
+        ['Broker heard last', `${(sim.time - conn.lastHeard.server).toFixed(1)}s ago${hb ? ` (timeout ${hb}s)` : ''}`],
+        ['Client heard last', `${(sim.time - conn.lastHeard.client).toFixed(1)}s ago`],
+        ['Frames in flight', conn.frames.length],
+        ['Publisher confirms', conn.chan?.confirms ? 'on' : 'off'],
+        ['Unacked delivery tags', unacked.map(([tag]) => tag).join(', ') || 'none'],
+      ],
+      jobs: unacked.map(([, e]) => e.msg.job),
+    };
+  },
+  publisher: (sim, ref) => {
+    const p = sim.find(ref.id);
+    if (!p) return null;
+    return {
+      title: p.name,
+      explain: 'An application process publishing with a plain AMQP client. Phase 3 replaces it with Celery\'s apply_async. With confirms on, the broker acks each publish once it is safely queued; anything unconfirmed when the connection drops has an unknown fate.',
+      refs: ['RMQ-PUBLISH-WHEN-DOWN', 'RMQ-PUBLISH-INTERRUPTION', 'RMQ-CONFIRM-WHEN', 'RMQ-CLIENT-RECOVERY'],
+      rows: [
+        ['Status', p.status()],
+        ['Sent', p.stats.sent],
+        ['Failed (no connection)', p.stats.failed],
+        ['Confirmed', p.stats.confirmed],
+        ['Awaiting confirm', p.unconfirmed.size],
+        ['Unconfirmed at disconnect', p.stats.unconfirmedAtDisconnect],
+      ],
+      actions: [['Kill process', () => p.kill()], ['Host lost', () => p.crashHost()], [toggle(p.partitioned, 'Heal partition', 'Partition'), () => p.setPartitioned(!p.partitioned)]],
+    };
+  },
+  worker: (sim, ref) => {
+    const wk = sim.find(ref.id);
+    if (!wk) return null;
+    return {
+      title: `Celery ${wk.name}`,
+      explain: 'The main process holds the broker connection and the reserved (prefetched) tasks. A prefork pool of child processes executes them. Click a pool process or the reserved area for details.',
+      refs: ['CEL-CONCURRENCY', 'CEL-PREFETCH', 'CEL-RESERVED', 'CEL-ACK-EARLY', 'CEL-ACK-LATE', 'CEL-KILL', 'CEL-RECONNECT', 'A6'],
+      rows: [
+        ['Status', wk.status()],
+        ['Concurrency', `${wk.concurrency} (prefork)`],
+        ['Prefetch count', `${wk.prefetchCount || 'unlimited'} = ${sim.cfg.prefetchMultiplier} × ${wk.concurrency}`],
+        ['Acks', wk.acksLate ? 'late (after execution)' : 'early (before execution)'],
+        ['Reserved', wk.reserved.length],
+        ['Executing', wk.children.filter((ch) => ch.task).length],
+        ['Succeeded / failed', `${wk.stats.succeeded} / ${wk.stats.failed}`],
+        ['WorkerLost / time limit', `${wk.stats.workerLost} / ${wk.stats.timeLimit}`],
+        ['Acks impossible (channel gone)', wk.stats.ackFailed],
+      ],
+      knobs: [['Slowdown factor', 'slowFactor', 1, 20, 0.5, (v) => `x${v}`]],
+      target: wk,
+      actions: [
+        ['Warm shutdown (TERM)', () => wk.warmShutdown()],
+        ['Cold shutdown (QUIT)', () => wk.coldShutdown()],
+        ['kill -9', () => wk.kill()],
+        ['Host lost', () => wk.crashHost()],
+        [toggle(wk.partitioned, 'Heal partition', 'Partition'), () => wk.setPartitioned(!wk.partitioned)],
+      ],
+    };
+  },
+  child: (sim, ref) => {
+    const wk = sim.find(ref.worker);
+    const ch = wk?.children.find((x) => x.pid === ref.pid);
+    if (!ch) return { title: `Process ${ref.pid}`, explain: 'This pool process has exited (it was killed or replaced).', rows: [] };
+    const t = ch.task;
+    return {
+      title: `${wk.name} · pool process ${ch.pid}`,
+      explain: 'A prefork child process. It runs one task at a time. If it is killed (OOM killer, hard time limit, SIGKILL) the worker replaces it. The task gets WorkerLostError and its message is acked unless task_reject_on_worker_lost is set.',
+      refs: ['CEL-WORKER-LOST', 'CEL-TIME-LIMITS', 'CEL-MAX-TASKS-PER-CHILD', 'A6', 'A8'],
+      rows: [
+        ['State', ch.state],
+        ['Task', t ? `#${t.req.msg.job.id}` : '-'],
+        ['Running for', t ? `${(sim.time - t.start).toFixed(1)}s` : '-'],
+        ['Tasks done', `${ch.done}${sim.cfg.maxTasksPerChild ? ` / ${sim.cfg.maxTasksPerChild}` : ''}`],
+      ],
+      jobs: t ? [t.req.msg.job] : [],
+      actions: [['SIGKILL (like OOM)', () => wk.killChild(ch.pid)]],
+    };
+  },
+  reserved: (sim, ref) => {
+    const wk = sim.find(ref.worker);
+    if (!wk) return null;
+    return {
+      title: `${wk.name} · reserved tasks`,
+      explain: 'Messages the broker has delivered (prefetched) that wait in the worker\'s main process for a free pool process. They are unacked at the broker, so if this worker dies they are redelivered elsewhere. Meanwhile other workers cannot have them.',
+      refs: ['CEL-RESERVED', 'CEL-PREFETCH', 'RMQ-AUTO-REQUEUE', 'A3'],
+      rows: [['Reserved', wk.reserved.length], ['Prefetch count', wk.prefetchCount || 'unlimited']],
+      jobs: wk.reserved.map((r) => r.msg.job),
+    };
+  },
+  downstream: (sim) => ({
     title: 'Downstream API',
-    explain: 'Your own dependency (database, HTTP API) that the handler calls. It is not part of the stack; it is here to create slow or failing work.',
+    explain: 'Your own dependency (database, HTTP API) that tasks call. Not part of the stack; it is here to create slow or failing work.',
     refs: [],
-    rows: [['Active calls', d.active], ['Latency', `${sim.cfg.downstreamLatency.toFixed(1)}s`], ['Error rate', `${Math.round(sim.cfg.downstreamErrorRate * 100)}%`]],
+    rows: [['Active calls', sim.downstream.active], ['Latency', `${sim.cfg.downstreamLatency.toFixed(1)}s`], ['Error rate', `${Math.round(sim.cfg.downstreamErrorRate * 100)}%`]],
     actions: [
       ['Outage (90% errors)', () => { sim.cfg.downstreamErrorRate = 0.9; sim.engine.log('error', 'Downstream outage'); }],
       ['Slow (+3s)', () => { sim.cfg.downstreamLatency += 3; sim.engine.log('warn', 'Downstream slowed'); }],
@@ -268,33 +405,34 @@ const inspect = {
 export const stack = {
   id: 'celery-rabbitmq-redis',
   name: 'Celery + RabbitMQ + Redis',
-  phase: 'Phase 1: RabbitMQ core with plain AMQP clients. Celery worker/producer and Redis backend come in later phases.',
+  phase: 'Phase 2: RabbitMQ + Celery workers. Producer is a plain AMQP publisher until phase 3; Redis backend in phase 5.',
   defaults,
   build,
   scenarios,
   knobs,
   inspect,
-  globalActions: [['Restart consumers', (sim) => sim.consumers.forEach((w) => { w.conn?.close('client', { reason: 'app restart' }); })]],
+  globalActions: [['Restart workers (apply settings)', (sim) => sim.rollingRestart()]],
   layout: (sim) => [
-    { w: 0.15, items: sim.publishers },
-    { w: 0.43, items: [sim.broker] },
-    { w: 0.26, items: sim.consumers },
+    { w: 0.14, items: sim.publishers },
+    { w: 0.4, items: [sim.broker] },
+    { w: 0.3, items: sim.workers },
     { w: 0.16, items: [sim.downstream] },
   ],
   sample(sim, now, last) {
     return {
       ready: sim.broker.up ? sim.broker.totalReady : 0,
       unacked: sim.broker.totalUnacked,
-      buffered: sim.consumers.reduce((a, w) => a + w.buffer.length, 0),
+      reserved: sim.workers.reduce((a, x) => a + x.reserved.length, 0),
       published: rate(now, last, 'published'),
       completed: rate(now, last, 'completed'),
+      failed: rate(now, last, 'failed') + rate(now, last, 'workerLost'),
       requeued: rate(now, last, 'requeued'),
       lost: rate(now, last, 'lost') + rate(now, last, 'publishFailed'),
     };
   },
   charts: [
-    { title: 'Messages', lines: [['ready', '#cbd5e1', 'ready'], ['unacked', '#f5b942', 'unacked'], ['buffered', '#a78bfa', 'in consumer buffers']] },
-    { title: 'Per second', lines: [['published', '#4ea1ff', 'published'], ['completed', '#2dd4bf', 'completed'], ['requeued', '#ff8a3d', 'requeued'], ['lost', '#ef4444', 'lost + failed publish']] },
+    { title: 'Messages', lines: [['ready', '#cbd5e1', 'ready'], ['unacked', '#f5b942', 'unacked'], ['reserved', '#a78bfa', 'reserved in workers']] },
+    { title: 'Per second', lines: [['published', '#4ea1ff', 'published'], ['completed', '#2dd4bf', 'success'], ['failed', '#fb7185', 'failure'], ['requeued', '#ff8a3d', 'requeued'], ['lost', '#ef4444', 'lost + failed publish']] },
   ],
   headline(sim) {
     const c = sim.engine.counts;
@@ -303,7 +441,8 @@ export const stack = {
     return [
       ['sim time', `${sim.time.toFixed(0)}s`],
       ['produced', c.produced || 0],
-      ['completed', c.completed || 0, 'good'],
+      ['success', c.completed || 0, 'good'],
+      ['failure', (c.failed || 0) + (c.workerLost || 0), c.failed || c.workerLost ? 'warn' : ''],
       ['ready', sim.broker.up ? sim.broker.totalReady : '-'],
       ['unacked', sim.broker.totalUnacked],
       ['requeued', c.requeued || 0, c.requeued ? 'warn' : ''],

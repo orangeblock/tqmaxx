@@ -2,7 +2,7 @@
 
 import { C } from './flat.js';
 
-const MSG = { ready: '#cbd5e1', unacked: '#f5b942', processing: '#4ade80', buffered: '#a78bfa' };
+const MSG = { ready: '#cbd5e1', unacked: '#f5b942', processing: '#4ade80', reserved: '#a78bfa' };
 
 // Persistent = filled, transient = hollow, redelivered = amber ring, not yet on disk = faded.
 function msgToken(v, x, y, size, msg, color) {
@@ -27,37 +27,57 @@ function publisher(v, p, r) {
   if (r.h > 64) v.mono(`unconfirmed ${p.unconfirmed.size}`, r.x + 10, r.y + 64, C.muted, 10);
 }
 
-function consumer(v, w, r, sim) {
-  const stroke = w.process === 'dead' ? C.bad : w.partitioned || w.draining || w.slowFactor > 1 ? C.warn : C.line;
-  v.box(r, w.process === 'dead' ? '#2a1416' : C.panel, stroke);
-  v.text(w.name, r.x + 10, r.y + 18, C.text, 12, 600);
-  v.mono(`${w.autoAck ? 'auto' : 'manual'} ack · prefetch ${sim.cfg.prefetch || '∞'}${w.slowFactor > 1 ? ` · slow x${w.slowFactor}` : ''}`, r.x + r.w - 10, r.y + 18, C.muted, 9, 'right');
-  v.mono(w.draining ? 'stopping' : w.status(), r.x + 10, r.y + 32, statusColor(w), 10);
+function worker(v, w, r, sim) {
+  const dead = w.process === 'dead';
+  const stroke = dead ? C.bad : w.partitioned || w.shutdown || w.slowFactor > 1 || !w.connected ? C.warn : C.line;
+  v.box(r, dead ? '#2a1416' : C.panel, stroke);
+  v.text(w.name, r.x + 10, r.y + 17, C.text, 12, 600);
+  v.mono(w.status(), r.x + 70, r.y + 17, statusColor(w), 10);
+  v.mono(`prefetch ${w.prefetchCount || '∞'} = ${sim.cfg.prefetchMultiplier}×${w.concurrency}`, r.x + r.w - 10, r.y + 17, C.muted, 9, 'right');
+  const s = w.stats;
+  v.mono(`${w.acksLate ? 'late' : 'early'} ack${w.slowFactor > 1 ? ` · slow x${w.slowFactor}` : ''} · ok ${s.succeeded} · fail ${s.failed}${s.workerLost ? ` · lost proc ${s.workerLost}` : ''}`, r.x + 10, r.y + 31, C.faint, 9);
 
-  // processing slot
-  const slot = { x: r.x + 10, y: r.y + 40, w: 54, h: Math.min(34, r.h - 56) };
-  const g = v.g;
-  g.strokeStyle = '#334155';
-  g.setLineDash(w.current ? [] : [3, 3]);
-  g.strokeRect(slot.x, slot.y, slot.w, slot.h);
-  g.setLineDash([]);
-  if (w.current) {
-    const job = w.current.d.msg.job;
-    const color = job.executions > 1 || job.completions > 0 ? C.dup : MSG.processing;
-    v.token(slot.x + slot.w / 2, slot.y + slot.h / 2 - 4, 10, color, job);
-    if (slot.h > 24) v.mono(`#${job.id}`, slot.x + slot.w / 2, slot.y + slot.h - 5, C.text, 9, 'center');
-    v.bar(slot.x, slot.y + slot.h - 2, slot.w, (sim.time - w.current.start) / (w.current.end - w.current.start), color);
-  }
-
-  // prefetch buffer: delivered to this process, not yet started
-  const bx = slot.x + slot.w + 10;
-  const per = Math.max(1, Math.floor((r.x + r.w - 10 - bx) / 12));
-  const rows = Math.max(1, Math.floor(slot.h / 12));
-  w.buffer.slice(0, per * rows).forEach((d, i) => {
-    msgToken(v, bx + 5 + (i % per) * 12, slot.y + 6 + Math.floor(i / per) * 12, 8, d.msg, MSG.buffered);
+  // prefork pool: one cell per child process
+  const top = r.y + 38;
+  const ah = Math.max(20, r.y + r.h - 8 - top);
+  const n = w.children.length;
+  const cw = Math.min(44, (r.w * 0.58 - 10) / Math.max(n, 1) - 4);
+  const ch = Math.min(44, ah);
+  w.children.forEach((child, i) => {
+    const cell = { x: r.x + 10 + i * (cw + 4), y: top, w: cw, h: ch };
+    const g = v.g;
+    g.fillStyle = child.state === 'spawning' ? '#1f1a10' : '#111620';
+    g.fillRect(cell.x, cell.y, cell.w, cell.h);
+    g.strokeStyle = child.task ? '#3f6b4f' : '#334155';
+    g.setLineDash(child.state === 'spawning' ? [3, 3] : []);
+    g.strokeRect(cell.x, cell.y, cell.w, cell.h);
+    g.setLineDash([]);
+    const t = child.task;
+    if (t) {
+      const job = t.req.msg.job;
+      const color = job.executions > 1 || job.completions > 0 ? C.dup : MSG.processing;
+      v.token(cell.x + cell.w / 2, cell.y + cell.h / 2 - 5, 9, color, job);
+      v.bar(cell.x, cell.y + cell.h - 3, cell.w, (sim.time - t.start) / (t.end - t.start), color);
+    } else if (child.state === 'spawning') {
+      v.mono('spawn', cell.x + cell.w / 2, cell.y + cell.h / 2 - 2, C.warn, 8, 'center');
+    }
+    if (ch > 30) v.mono(String(child.pid), cell.x + cell.w / 2, cell.y + cell.h - 6, C.faint, 8, 'center');
+    v.hit(cell, { kind: 'child', id: `${w.id}#${child.pid}`, worker: w.id, pid: child.pid });
   });
-  if (w.buffer.length > per * rows) v.mono(`+${w.buffer.length - per * rows}`, r.x + r.w - 10, slot.y + slot.h, C.warn, 9, 'right');
-  if (r.h > 86) v.mono(`ok ${w.stats.ok} · err ${w.stats.errors}${w.stats.ackFailed ? ` · ack lost ${w.stats.ackFailed}` : ''}`, r.x + 10, r.y + r.h - 8, C.muted, 9);
+
+  // reserved: delivered by the broker, waiting in the main process for a free child
+  const rx = r.x + 10 + n * (cw + 4) + 6;
+  const res = { x: rx, y: top, w: r.x + r.w - 10 - rx, h: ch };
+  v.g.strokeStyle = '#3b3358';
+  v.g.strokeRect(res.x, res.y, res.w, res.h);
+  v.mono(`reserved ${w.reserved.length}`, res.x + 4, res.y + 9, C.faint, 8);
+  const per = Math.max(1, Math.floor((res.w - 8) / 11));
+  const rows = Math.max(1, Math.floor((res.h - 14) / 11));
+  w.reserved.slice(0, per * rows).forEach((d, i) => {
+    msgToken(v, res.x + 8 + (i % per) * 11, res.y + 18 + Math.floor(i / per) * 11, 8, d.msg, MSG.reserved);
+  });
+  if (w.reserved.length > per * rows) v.mono(`+${w.reserved.length - per * rows}`, res.x + res.w - 3, res.y + 9, C.warn, 8, 'right');
+  v.hit(res, { kind: 'reserved', id: `${w.id}#reserved`, worker: w.id });
 }
 
 function downstream(v, d, r, sim) {
@@ -69,10 +89,10 @@ function downstream(v, d, r, sim) {
   v.mono(`active   ${d.active}`, box.x + 10, box.y + 58);
   v.mono(`latency  ${sim.cfg.downstreamLatency.toFixed(1)}s`, box.x + 10, box.y + 76, sim.cfg.downstreamLatency > 3 ? C.warn : C.muted);
   v.mono(`errors   ${Math.round(err * 100)}%`, box.x + 10, box.y + 94, err > 0.3 ? C.bad : C.muted);
-  for (const w of sim.consumers) {
+  for (const w of sim.workers) {
     const wr = v.rects.get(w);
     if (!wr) continue;
-    const busy = !!w.current;
+    const busy = w.children.some((ch) => ch.task);
     v.curve([wr.x + wr.w, wr.y + wr.h / 2], [box.x, box.y + box.h / 2], busy ? (err > 0.3 ? C.bad : '#64748b') : 'rgba(100,116,139,0.18)', busy ? 1.5 : 1, [5, 4]);
   }
 }
@@ -89,11 +109,13 @@ function rabbitmq(v, b, r, sim) {
   v.text('exchange ""', ex.x + 10, ex.y + 22, C.text, 12, 600);
   v.mono('direct (default)', ex.x + 10, ex.y + 40, C.muted, 10);
   v.mono('routes by queue name', ex.x + 10, ex.y + 54, C.faint, 9);
+  v.hit(ex, { kind: 'exchange', id: 'exchange:' });
 
   const qb = { x: ex.x + ex.w + 40, y: r.y + 44, w: r.x + r.w - 14 - (ex.x + ex.w + 40), h: 190 };
   v.curve([ex.x + ex.w, ex.y + ex.h / 2], [qb.x, ex.y + ex.h / 2], C.muted, 1.5);
   v.mono('key=tasks', ex.x + ex.w + 20, ex.y + ex.h / 2 - 6, C.faint, 9, 'center');
   v.box(qb, C.panel2, C.line, 6);
+  v.hit(qb, { kind: 'queue', id: `queue:${q.name}`, name: q.name });
   v.text('queue "tasks"', qb.x + 10, qb.y + 18, C.text, 12, 600);
   v.mono('durable · classic', qb.x + 104, qb.y + 18, C.muted, 10);
   v.mono(`ready ${b.up ? q.ready.length : '-'}`, qb.x + qb.w - 10, qb.y + 18, C.muted, 11, 'right');
@@ -108,22 +130,30 @@ function rabbitmq(v, b, r, sim) {
   }
   if (list.length > visible) v.mono(`+${list.length - visible} more`, qb.x + qb.w / 2, qb.y + qb.h - 8, C.warn, 10, 'center');
 
-  // unacked deliveries, grouped by the consumer connection holding them
+  // unacked deliveries, grouped by the consuming connection holding them
   const ua = { x: r.x + 14, y: qb.y + qb.h + 16, w: r.w - 28 };
   v.text('unacked deliveries', ua.x, ua.y + 4, C.text, 12, 600);
   v.mono('released by ack, requeued when the connection closes', ua.x + ua.w, ua.y + 4, C.faint, 9, 'right');
   let y = ua.y + 22;
-  const conns = [...b.conns].filter((c) => c.client.kind === 'consumer');
-  for (const conn of conns) {
+  const conns = [...b.conns].filter((c) => c.client.kind !== 'publisher');
+  const fit = Math.max(1, Math.floor((r.y + r.h - 120 - y) / 18));
+  for (const conn of conns.slice(0, fit)) {
     const n = conn.chan.unacked.size;
+    const prefetch = q.consumers.find((c) => c.conn === conn)?.prefetch;
     v.mono(`${conn.client.name}`, ua.x, y + 4, C.muted, 10);
-    v.mono(`${n}/${sim.cfg.prefetch || '∞'}`, ua.x + 96, y + 4, C.faint, 9);
+    v.mono(`${n}/${prefetch === undefined ? '-' : prefetch || '∞'}`, ua.x + 96, y + 4, C.faint, 9);
+    const per = Math.floor((ua.w - 140) / 11);
     let i = 0;
     for (const { msg } of conn.chan.unacked.values()) {
-      if (i > 28) break;
+      if (i >= per) break;
       msgToken(v, ua.x + 136 + i * 11, y, 8, msg, MSG.unacked);
       i++;
     }
+    v.hit({ x: ua.x - 4, y: y - 8, w: ua.w + 8, h: 16 }, { kind: 'connection', id: `conn:${conn.id}`, conn: conn.id });
+    y += 18;
+  }
+  if (conns.length > fit) {
+    v.mono(`+${conns.length - fit} more connections (zoom or click a worker)`, ua.x, y + 4, C.faint, 9);
     y += 18;
   }
 
@@ -141,6 +171,7 @@ function rabbitmq(v, b, r, sim) {
     v.mono(conn.client.name, ua.x, yy, C.muted, 10);
     v.bar(ua.x + 100, yy - 5, 120, frac, frac > 0.75 ? C.bad : frac > 0.5 ? C.warn : C.good, 4);
     v.mono(`${silent.toFixed(1)}s silent${conn.chan.confirms ? ' · confirms' : ''}`, ua.x + 230, yy, frac > 0.5 ? C.warn : C.faint, 9);
+    v.hit({ x: ua.x - 4, y: yy - 11, w: ua.w + 8, h: 15 }, { kind: 'connection', id: `conn:${conn.id}`, conn: conn.id });
     k++;
   }
   if (b.pendingFlush.length) v.mono(`awaiting disk flush: ${b.pendingFlush.length}`, r.x + r.w - 14, r.y + r.h - 8, C.faint, 9, 'right');
@@ -154,4 +185,4 @@ function rabbitmq(v, b, r, sim) {
   }
 }
 
-export const DRAWERS = { publisher, consumer, downstream, rabbitmq };
+export const DRAWERS = { publisher, worker, downstream, rabbitmq };

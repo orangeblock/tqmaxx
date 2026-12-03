@@ -89,6 +89,13 @@ input[type=range] { width: 100%; accent-color: var(--accent); }
 select { background: #202736; color: var(--text); border: 1px solid var(--line); border-radius: 4px; padding: 3px; }
 
 #view { grid-area: view; position: relative; overflow: hidden; }
+body.no-left { grid-template-columns: 0 1fr 320px; }
+body.no-right { grid-template-columns: 290px 1fr 0; }
+body.no-left.no-right { grid-template-columns: 0 1fr 0; }
+body.no-left #left, body.no-right #right { display: none; }
+#zoom { position: absolute; top: 8px; right: 10px; display: flex; gap: 4px; align-items: center; }
+#zoom button { min-width: 28px; padding: 2px 8px; }
+#zoom span { font-size: 10px; color: var(--muted); margin-left: 4px; }
 #view canvas { display: block; }
 
 #legend {

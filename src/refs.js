@@ -2,6 +2,7 @@
 // in src/ exists here and in the register, so nothing is implemented without a source.
 
 const RMQ = 'https://www.rabbitmq.com';
+const CEL = 'https://docs.celeryq.dev/en/stable/userguide';
 
 export const REFS = {
   'AMQP-DEFAULT-EXCHANGE': { title: 'Default exchange routes by queue name', url: `${RMQ}/tutorials/amqp-concepts#exchange-default` },
@@ -28,9 +29,30 @@ export const REFS = {
   'RMQ-CONSUMER-TIMEOUT': { title: 'Consumer ack timeout: quorum queues only (4.3+)', url: `${RMQ}/docs/consumers#acknowledgement-timeout` },
   'RMQ-CLIENT-RECOVERY': { title: 'Connection recovery is client-specific', url: `${RMQ}/docs/publishers#connection-recovery` },
   'RMQ-NODE-CRASH-CLOSES': { title: 'Crashed broker process closes client sockets', url: 'https://man7.org/linux/man-pages/man2/_exit.2.html#DESCRIPTION' },
+  'CEL-CONCURRENCY': { title: 'Prefork pool; concurrency defaults to CPU count', url: `${CEL}/workers.html#concurrency` },
+  'CEL-PREFETCH': { title: 'Prefetch = multiplier (4) x concurrency', url: `${CEL}/configuration.html#std-setting-worker_prefetch_multiplier` },
+  'CEL-RESERVED': { title: 'Reserved = received, waiting to execute', url: `${CEL}/workers.html#dump-of-reserved-tasks` },
+  'CEL-ACK-EARLY': { title: 'Default: ack just before execution', url: `${CEL}/tasks.html#Task.acks_late` },
+  'CEL-ACK-LATE': { title: 'task_acks_late: ack after execution', url: `${CEL}/configuration.html#std-setting-task_acks_late` },
+  'CEL-ACK-ON-FAILURE': { title: 'Failed tasks are still acknowledged', url: 'https://docs.celeryq.dev/en/stable/faq.html#faq-acks-late-vs-retry' },
+  'CEL-WORKER-LOST': { title: 'Killed child: acked unless reject_on_worker_lost', url: `${CEL}/configuration.html#std-setting-task_reject_on_worker_lost` },
+  'CEL-TIME-LIMITS': { title: 'Soft and hard time limits', url: `${CEL}/workers.html#time-limits` },
+  'CEL-MAX-TASKS-PER-CHILD': { title: 'Replace process after N tasks', url: `${CEL}/workers.html#max-tasks-per-child-setting` },
+  'CEL-WARM-SHUTDOWN': { title: 'Warm shutdown finishes executing tasks', url: `${CEL}/workers.html#worker-warm-shutdown` },
+  'CEL-COLD-SHUTDOWN': { title: 'Cold shutdown stops executing tasks', url: `${CEL}/workers.html#worker-cold-shutdown` },
+  'CEL-KILL': { title: 'KILL loses executing tasks unless acks_late', url: `${CEL}/workers.html#stopping-the-worker` },
+  'CEL-CONN-LOSS': { title: 'Connection loss: late-ack tasks run twice', url: `${CEL}/configuration.html#std-setting-worker_cancel_long_running_tasks_on_connection_loss` },
+  'CEL-RECONNECT': { title: 'Broker connection retry with growing wait', url: `${CEL}/configuration.html#std-setting-broker_connection_retry` },
+  'CEL-HEARTBEAT': { title: 'broker_heartbeat 120s, negotiated by server', url: `${CEL}/configuration.html#std-setting-broker_heartbeat` },
+  'CEL-NOT-MODELLED': { title: 'Prefetch reduction after reconnect (not modelled)', url: `${CEL}/configuration.html#std-setting-worker_enable_prefetch_count_reduction` },
+  A6: { title: 'Assumption: tasks go only to idle pool processes', assumption: true },
+  A7: { title: 'Assumption: cold shutdown does not ack stopped tasks', assumption: true },
+  A8: { title: 'Assumption: spawning a pool process takes 0.5 s', assumption: true },
+  A9: { title: 'Assumption: effective heartbeat = server 60 s', assumption: true },
+  A10: { title: 'Assumption: reconnect wait grows 1 s per attempt, max 10 s', assumption: true },
   A1: { title: 'Assumption: on-close requeue keeps original position', assumption: true },
   A2: { title: 'Assumption: unacked persistent messages recover as redelivered', assumption: true },
-  A3: { title: 'Assumption: closed channel drops unstarted buffered deliveries', assumption: true },
+  A3: { title: 'Assumption: closed channel drops unstarted reserved deliveries', assumption: true },
   A4: { title: 'Assumption: disk flush every 0.25 s', assumption: true },
   A5: { title: 'Assumption: TCP reliable, constant latency', assumption: true },
 };

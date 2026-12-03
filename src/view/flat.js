@@ -24,24 +24,86 @@ export class FlatView {
     this.selected = null;
     this.canvas = document.createElement('canvas');
     this.canvas.style.cssText = 'display:block;width:100%;height:100%;cursor:pointer';
-    container.appendChild(this.canvas);
+    container.prepend(this.canvas);
     this.g = this.canvas.getContext('2d');
     this.hits = [];
     this.tokenHits = [];
-    this.canvas.addEventListener('click', (e) => this.pick(e));
+    this.zoom = 1;
+    this.bindPointer();
     new ResizeObserver(() => this.resize()).observe(container);
     this.resize();
   }
 
+  // Screen = logical * (fitScale * zoom) + (tx, ty)
   resize() {
     const dpr = devicePixelRatio;
     const w = this.container.clientWidth, h = this.container.clientHeight;
     this.canvas.width = w * dpr;
     this.canvas.height = h * dpr;
-    this.scale = Math.min(w / W, (h - 30) / H);
-    this.ox = (w - W * this.scale) / 2;
-    this.oy = 6;
     this.dpr = dpr;
+    this.fitScale = Math.min(w / W, (h - 30) / H);
+    if (this.zoom === 1) this.fit();
+  }
+
+  fit() {
+    const w = this.container.clientWidth;
+    this.zoom = 1;
+    this.scale = this.fitScale;
+    this.tx = (w - W * this.scale) / 2;
+    this.ty = 6;
+  }
+
+  zoomAt(factor, sx, sy) {
+    const z = Math.max(0.5, Math.min(8, this.zoom * factor));
+    const lx = (sx - this.tx) / this.scale, ly = (sy - this.ty) / this.scale;
+    this.zoom = z;
+    this.scale = this.fitScale * z;
+    this.tx = sx - lx * this.scale;
+    this.ty = sy - ly * this.scale;
+  }
+
+  // Wheel zooms at the cursor, drag pans, double-click fits; a drag is not a click.
+  bindPointer() {
+    const cv = this.canvas;
+    const local = (e) => {
+      const b = cv.getBoundingClientRect();
+      return [e.clientX - b.left, e.clientY - b.top];
+    };
+    cv.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      // deltaMode 1 = lines (Firefox mouse wheel); clamp so one wheel notch is at most ~1.5x
+      const dy = Math.max(-100, Math.min(100, e.deltaMode === 1 ? e.deltaY * 33 : e.deltaY));
+      this.zoomAt(Math.exp(-dy * 0.004), ...local(e));
+    }, { passive: false });
+    let drag = null;
+    cv.addEventListener('pointerdown', (e) => {
+      drag = { x: e.clientX, y: e.clientY, moved: false };
+      cv.setPointerCapture(e.pointerId);
+    });
+    cv.addEventListener('pointermove', (e) => {
+      if (!drag) return;
+      const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+      if (!drag.moved && Math.hypot(dx, dy) < 4) return;
+      drag.moved = true;
+      cv.style.cursor = 'grabbing';
+      this.tx += dx;
+      this.ty += dy;
+      drag.x = e.clientX;
+      drag.y = e.clientY;
+    });
+    cv.addEventListener('pointerup', (e) => {
+      if (drag && !drag.moved) this.pick(...local(e));
+      drag = null;
+      cv.style.cursor = 'pointer';
+    });
+    cv.addEventListener('dblclick', () => this.fit());
+    for (const b of this.container.querySelectorAll('[data-zoom]')) {
+      b.onclick = () => {
+        const w = this.container.clientWidth, h = this.container.clientHeight;
+        if (b.dataset.zoom === 'fit') this.fit();
+        else this.zoomAt(b.dataset.zoom === 'in' ? 1.8 : 1 / 1.8, w / 2, h / 2);
+      };
+    }
   }
 
   update(sim) {
@@ -55,7 +117,7 @@ export class FlatView {
     g.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     g.fillStyle = C.bg;
     g.fillRect(0, 0, this.canvas.width, this.canvas.height);
-    g.setTransform(this.dpr * this.scale, 0, 0, this.dpr * this.scale, this.dpr * this.ox, this.dpr * this.oy);
+    g.setTransform(this.dpr * this.scale, 0, 0, this.dpr * this.scale, this.dpr * this.tx, this.dpr * this.ty);
     this.hits = [];
     this.tokenHits = [];
     this.ports = new Map();
@@ -67,8 +129,9 @@ export class FlatView {
     for (const [comp, r] of rects) this.ports.set(comp.id, portFor(comp, r));
     for (const conn of conns) this.drawConnection(conn, rects);
     for (const [comp, r] of rects) {
-      DRAWERS[comp.kind](this, comp, r, sim);
+      // parent first so hits registered by the drawer (queue, pool process...) win
       this.hit(r, { kind: comp.kind, id: comp.id });
+      DRAWERS[comp.kind](this, comp, r, sim);
     }
     for (const conn of conns) this.drawFrames(conn, rects);
   }
@@ -232,10 +295,9 @@ export class FlatView {
     }
   }
 
-  pick(e) {
-    const rect = this.canvas.getBoundingClientRect();
-    const x = (e.clientX - rect.left - this.ox) / this.scale;
-    const y = (e.clientY - rect.top - this.oy) / this.scale;
+  pick(sx, sy) {
+    const x = (sx - this.tx) / this.scale;
+    const y = (sy - this.ty) / this.scale;
     for (let i = this.tokenHits.length - 1; i >= 0; i--) {
       const t = this.tokenHits[i];
       if (Math.abs(x - t.x) <= t.r / 2 + 2 && Math.abs(y - t.y) <= t.r / 2 + 2) return this.select({ kind: 'job', job: t.job });
@@ -255,7 +317,6 @@ export class FlatView {
 
 function portFor(comp, r) {
   if (comp.kind === 'publisher') return [r.x + r.w, r.y + r.h / 2];
-  if (comp.kind === 'consumer') return [r.x, r.y + r.h / 2];
   return [r.x, r.y + r.h / 2];
 }
 

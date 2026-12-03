@@ -18,6 +18,10 @@
       <button data-speed="4">4x</button>
       <button id="reset">Restart scenario</button>
     </div>
+    <div class="transport">
+      <button id="toggle-left" class="on" title="Show or hide scenarios and knobs">Controls</button>
+      <button id="toggle-right" class="on" title="Show or hide inspector and events">Inspector</button>
+    </div>
     <div id="stats"></div>
   </header>
 
@@ -34,12 +38,18 @@
   </aside>
 
   <main id="view">
+    <div id="zoom">
+      <button data-zoom="in" title="Zoom in (or scroll)">+</button>
+      <button data-zoom="out" title="Zoom out">-</button>
+      <button data-zoom="fit" title="Fit (or double-click)">Fit</button>
+      <span>scroll to zoom · drag to pan</span>
+    </div>
     <div id="legend">
       <span style="--c:#cbd5e1">ready</span>
       <span style="--c:#f5b942">unacked</span>
-      <span style="--c:#a78bfa">in consumer buffer</span>
-      <span style="--c:#4ade80">processing</span>
-      <span style="--c:#e879f9">processed again</span>
+      <span style="--c:#a78bfa">reserved in worker</span>
+      <span style="--c:#4ade80">executing</span>
+      <span style="--c:#e879f9">executed again</span>
       <span class="hollow">transient (hollow)</span>
       <span class="ring">redelivered (ring)</span>
       <span class="faded">not yet on disk (faded)</span>

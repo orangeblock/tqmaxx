@@ -2,7 +2,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { quietSim, run, publish, queue } from './helpers.js';
+import { quietSim, run, publish, queue, addConsumer } from './helpers.js';
 import { OS_TCP_DETECT_SECONDS } from '../src/amqp/client.js';
 
 test('AMQP-DEFAULT-EXCHANGE: routing key = queue name reaches the queue', () => {
@@ -25,8 +25,8 @@ test('AMQP-UNROUTABLE: unknown routing key without mandatory is discarded', () =
 
 test('RMQ-PREFETCH: each consumer holds at most `prefetch` unacked deliveries', () => {
   const sim = quietSim({ prefetch: 2, taskTime: 1000 });
-  sim.addConsumer();
-  sim.addConsumer();
+  addConsumer(sim);
+  addConsumer(sim);
   run(sim, 0.5);
   publish(sim, 10);
   run(sim, 1);
@@ -36,7 +36,7 @@ test('RMQ-PREFETCH: each consumer holds at most `prefetch` unacked deliveries', 
 
 test('RMQ-PREFETCH: prefetch 0 means unlimited', () => {
   const sim = quietSim({ prefetch: 0, taskTime: 1000 });
-  sim.addConsumer();
+  addConsumer(sim);
   run(sim, 0.5);
   publish(sim, 10);
   run(sim, 1);
@@ -46,7 +46,7 @@ test('RMQ-PREFETCH: prefetch 0 means unlimited', () => {
 
 test('RMQ-AUTOACK-NO-PREFETCH: auto-ack deliveries ignore prefetch and leave the broker', () => {
   const sim = quietSim({ prefetch: 1, ackMode: 'auto', taskTime: 1000 });
-  sim.addConsumer();
+  addConsumer(sim);
   run(sim, 0.5);
   publish(sim, 5);
   run(sim, 1);
@@ -57,9 +57,9 @@ test('RMQ-AUTOACK-NO-PREFETCH: auto-ack deliveries ignore prefetch and leave the
 
 test('RMQ-ROUND-ROBIN: consumers with credit are served in turn', () => {
   const sim = quietSim({ prefetch: 0, taskTime: 1000 });
-  sim.addConsumer();
-  sim.addConsumer();
-  sim.addConsumer();
+  addConsumer(sim);
+  addConsumer(sim);
+  addConsumer(sim);
   run(sim, 0.5);
   publish(sim, 9);
   run(sim, 1);
@@ -69,8 +69,8 @@ test('RMQ-ROUND-ROBIN: consumers with credit are served in turn', () => {
 
 test('RMQ-DELIVERY-TAGS: tags are per channel and increase monotonically', () => {
   const sim = quietSim({ prefetch: 0, taskTime: 1000 });
-  sim.addConsumer();
-  sim.addConsumer();
+  addConsumer(sim);
+  addConsumer(sim);
   run(sim, 0.5);
   publish(sim, 4);
   run(sim, 1);
@@ -82,7 +82,7 @@ test('RMQ-DELIVERY-TAGS: tags are per channel and increase monotonically', () =>
 
 test('RMQ-ACK-MODES: a manual ack removes the message', () => {
   const sim = quietSim({ prefetch: 1, taskTime: 0.01 });
-  sim.addConsumer();
+  addConsumer(sim);
   run(sim, 0.5);
   publish(sim, 3);
   run(sim, 3);
@@ -93,7 +93,7 @@ test('RMQ-ACK-MODES: a manual ack removes the message', () => {
 
 test('RMQ-AUTO-REQUEUE + OS-EXIT-CLOSES-FDS: killed manual-ack consumer, deliveries requeued at once as redelivered', () => {
   const sim = quietSim({ prefetch: 3, taskTime: 1000 });
-  sim.addConsumer();
+  addConsumer(sim);
   run(sim, 0.5);
   publish(sim, 3);
   run(sim, 1);
@@ -107,7 +107,7 @@ test('RMQ-AUTO-REQUEUE + OS-EXIT-CLOSES-FDS: killed manual-ack consumer, deliver
 
 test('RMQ-REQUEUE-POSITION (A1): requeued messages return to their original position', () => {
   const sim = quietSim({ prefetch: 1, taskTime: 1000 });
-  sim.addConsumer();
+  addConsumer(sim);
   run(sim, 0.5);
   publish(sim, 4); // #1 delivered, #2..#4 ready
   run(sim, 1);
@@ -119,7 +119,7 @@ test('RMQ-REQUEUE-POSITION (A1): requeued messages return to their original posi
 
 test('RMQ-ACK-MODES: killed auto-ack consumer loses what it held', () => {
   const sim = quietSim({ ackMode: 'auto', taskTime: 1000 });
-  sim.addConsumer();
+  addConsumer(sim);
   run(sim, 0.5);
   publish(sim, 4);
   run(sim, 1);
@@ -131,7 +131,7 @@ test('RMQ-ACK-MODES: killed auto-ack consumer loses what it held', () => {
 
 test('RMQ-HEARTBEAT: lost host is detected only after the heartbeat timeout', () => {
   const sim = quietSim({ heartbeat: 10, prefetch: 2, taskTime: 1000 });
-  sim.addConsumer();
+  addConsumer(sim);
   run(sim, 0.5);
   publish(sim, 2);
   run(sim, 1);
@@ -147,7 +147,7 @@ test('RMQ-HEARTBEAT: lost host is detected only after the heartbeat timeout', ()
 
 test('RMQ-HEARTBEAT: any traffic keeps a healthy idle connection alive', () => {
   const sim = quietSim({ heartbeat: 6 });
-  sim.addConsumer();
+  addConsumer(sim);
   run(sim, 60);
   assert.ok(sim.consumers[0].connected);
   assert.equal(sim.broker.conns.size, 1);
@@ -155,7 +155,7 @@ test('RMQ-HEARTBEAT: any traffic keeps a healthy idle connection alive', () => {
 
 test('RMQ-HEARTBEAT-DISABLED: without heartbeats a lost host takes ~11 minutes to detect', () => {
   const sim = quietSim({ heartbeat: 0, prefetch: 1, taskTime: 10000 });
-  sim.addConsumer();
+  addConsumer(sim);
   run(sim, 0.5);
   publish(sim, 1);
   run(sim, 1);
@@ -171,7 +171,7 @@ test('RMQ-NACK: reject requeue=false without DLX discards; requeue=true puts it 
     const sim = quietSim({ onError, poisonRate: 1, prefetch: 1, taskTime: 0.01 });
     publish(sim, 1);
     sim.cfg.poisonRate = 0;
-    sim.addConsumer();
+    addConsumer(sim);
     run(sim, 0.6);
     sim.consumers[0].kill(); // stop it before a requeued message is redelivered again
     run(sim, 0.5);
@@ -232,12 +232,12 @@ test('RMQ-PUBLISH-WHEN-DOWN: publishing without a connection fails at the client
 
 test('partition: acks stall, broker requeues after heartbeat timeout, work is duplicated', () => {
   const sim = quietSim({ heartbeat: 6, prefetch: 1, taskTime: 2 });
-  sim.addConsumer();
+  addConsumer(sim);
   run(sim, 0.5);
   publish(sim, 1);
   run(sim, 0.3);
   sim.consumers[0].setPartitioned(true);
-  sim.addConsumer(); // a healthy consumer to take the redelivery
+  addConsumer(sim); // a healthy consumer to take the redelivery
   run(sim, 30);
   sim.consumers[0].setPartitioned(false);
   run(sim, 15);
@@ -245,12 +245,12 @@ test('partition: acks stall, broker requeues after heartbeat timeout, work is du
 });
 
 test('determinism: same seed, same outcome', () => {
-  const a = quietSim({ publishRate: 3, consumerCount: 0 });
-  const b = quietSim({ publishRate: 3, consumerCount: 0 });
+  const a = quietSim({ publishRate: 3 });
+  const b = quietSim({ publishRate: 3 });
   for (const s of [a, b]) {
     s.addPublisher();
-    s.addConsumer();
-    s.addConsumer();
+    addConsumer(s);
+    addConsumer(s);
     run(s, 30);
   }
   assert.deepEqual(a.engine.counts, b.engine.counts);

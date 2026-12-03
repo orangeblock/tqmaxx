@@ -41,6 +41,11 @@ export class UI {
         document.querySelectorAll('[data-speed]').forEach((x) => x.classList.toggle('on', x === b));
       };
     });
+    for (const [btn, cls] of [['#toggle-left', 'no-left'], ['#toggle-right', 'no-right']]) {
+      $(btn).onclick = () => {
+        $(btn).classList.toggle('on', !document.body.classList.toggle(cls));
+      };
+    }
     document.addEventListener('keydown', (e) => {
       if (e.code === 'Space' && e.target === document.body) { e.preventDefault(); this.app.togglePause(); }
     });
@@ -133,11 +138,6 @@ export class UI {
 
   // ---------- inspector ----------
 
-  findComponent(ref) {
-    const sim = this.sim;
-    return [sim.broker, sim.downstream, ...sim.publishers, ...sim.consumers].find((c) => c.id === ref.id);
-  }
-
   select(ref) {
     this.selection = ref;
     const el = $('#inspector');
@@ -150,9 +150,8 @@ export class UI {
       this.refreshInspector();
       return;
     }
-    const comp = this.findComponent(ref);
-    if (!comp) return this.select(null);
-    const info = this.stack.inspect[comp.kind](comp, this.sim);
+    const info = this.stack.inspect[ref.kind](this.sim, ref);
+    if (!info) return this.select(null);
     el.innerHTML = `<h3>${esc(info.title)}</h3><p class="explain">${esc(info.explain)}</p>${refLinks(info.refs)}
       <div class="actions"></div><div class="knobs"></div><div class="live"></div>`;
     const act = el.querySelector('.actions');
@@ -162,6 +161,7 @@ export class UI {
       b.onclick = () => { fn(); this.select(ref); };
       act.appendChild(b);
     }
+    const comp = info.target;
     for (const [label, key, min, max, step, fmt] of info.knobs || []) {
       const row = document.createElement('label');
       row.className = 'ctl';
@@ -190,9 +190,8 @@ export class UI {
       ]);
       html += '<h4>History</h4><ol class="hist">' + j.history.map((h) => `<li><time>${h.t.toFixed(1)}</time>${esc(h.msg)}</li>`).join('') + '</ol>';
     } else {
-      const comp = this.findComponent(ref);
-      if (!comp) { live.innerHTML = '<p class="muted">This component has exited.</p>'; return; }
-      const info = this.stack.inspect[comp.kind](comp, this.sim);
+      const info = this.stack.inspect[ref.kind](this.sim, ref);
+      if (!info) { live.innerHTML = '<p class="muted">This component has exited.</p>'; return; }
       html = kv(info.rows);
       if (info.jobs?.length) {
         html += '<h4>Holding</h4>' + info.jobs.slice(0, 20).map((j) => `<a data-job="${j.id}">#${j.id}</a>`).join(' ');
