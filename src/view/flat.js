@@ -158,7 +158,7 @@ export class FlatView {
     return rects;
   }
 
-  // Where a connection meets the broker: left edge for publishers, right edge for consumers,
+  // Where a connection meets the broker: left edge for producers, right edge for consumers,
   // at the client's height so lines stay mostly horizontal.
   brokerPort(conn, rects) {
     const b = rects.get(conn.server);
@@ -316,7 +316,7 @@ export class FlatView {
 }
 
 function portFor(comp, r) {
-  if (comp.kind === 'publisher') return [r.x + r.w, r.y + r.h / 2];
+  if (comp.kind === 'producer') return [r.x + r.w, r.y + r.h / 2];
   return [r.x, r.y + r.h / 2];
 }
 

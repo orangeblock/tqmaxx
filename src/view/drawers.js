@@ -19,12 +19,44 @@ function statusColor(client) {
   return client.conn.broken ? C.warn : C.muted;
 }
 
-function publisher(v, p, r) {
-  v.box(r, '#17263a', p.process === 'dead' ? C.bad : p.partitioned ? C.warn : C.line);
-  v.text(p.name, r.x + 10, r.y + 18, C.text, 12, 600);
-  v.mono(p.status(), r.x + 10, r.y + 34, statusColor(p), 10);
-  v.mono(`sent ${p.stats.sent}${p.stats.failed ? ` · failed ${p.stats.failed}` : ''}`, r.x + 10, r.y + 50, p.stats.failed ? C.bad : C.muted, 10);
-  if (r.h > 64) v.mono(`unconfirmed ${p.unconfirmed.size}`, r.x + 10, r.y + 64, C.muted, 10);
+// Pool slots: dashed = not opened yet, outlined = open and idle, filled = held by a call.
+function producer(v, p, r) {
+  const dead = p.process === 'dead';
+  v.box(r, '#17263a', dead ? C.bad : p.partitioned ? C.warn : p.waiting.length ? C.bad : C.line);
+  v.text(p.name, r.x + 10, r.y + 17, C.text, 12, 600);
+  v.mono(p.status(), r.x + 10, r.y + 31, dead || p.waiting.length ? C.bad : p.retrying.size ? C.warn : C.muted, 9);
+
+  const limit = p.poolLimit || p.pool.length;
+  const y = r.y + 40;
+  v.mono('pool', r.x + 10, y + 9, C.faint, 9);
+  const per = Math.max(1, Math.floor((r.w - 46) / 12));
+  const g = v.g;
+  for (let i = 0; i < Math.max(limit, 1); i++) {
+    const cell = { x: r.x + 38 + (i % per) * 12, y: y + Math.floor(i / per) * 12, w: 10, h: 10 };
+    const e = p.pool[i];
+    if (!e) {
+      g.strokeStyle = '#334155';
+      g.setLineDash([2, 2]);
+      g.strokeRect(cell.x, cell.y, cell.w, cell.h);
+      g.setLineDash([]);
+      continue;
+    }
+    const color = !e.call ? null : e.call.state === 'awaiting confirm' ? '#2dd4bf' : e.call.state === 'publishing' ? '#4ea1ff' : C.warn;
+    g.strokeStyle = !e.conn ? C.warn : e.conn.broken ? C.bad : '#64748b';
+    g.strokeRect(cell.x, cell.y, cell.w, cell.h);
+    if (color) v.token(cell.x + 5, cell.y + 5, 7, color, e.call.job);
+    if (e.conn) v.hit(cell, { kind: 'connection', id: `conn:${e.conn.id}`, conn: e.conn.id });
+  }
+  let yy = y + 12 * Math.ceil(Math.max(limit, 1) / per) + 10;
+  if (p.waiting.length && yy < r.y + r.h - 20) {
+    v.mono(`blocked ${p.waiting.length}`, r.x + 10, yy + 4, C.bad, 9);
+    p.waiting.slice(0, per - 2).forEach((c, i) => v.token(r.x + 62 + i * 10, yy, 7, C.bad, c.job, { hollow: true }));
+    yy += 14;
+  }
+  const s = p.stats;
+  if (yy < r.y + r.h - 6) v.mono(`calls ${s.calls} · retries ${s.retries}`, r.x + 10, yy + 4, C.muted, 9);
+  if (yy + 14 < r.y + r.h - 6) v.mono(`OperationalError ${s.errors}`, r.x + 10, yy + 18, s.errors ? C.bad : C.faint, 9);
+  if (yy + 28 < r.y + r.h - 6) v.mono(`confirm_publish ${p.sim.cfg.confirms ? 'on' : 'off'}`, r.x + 10, yy + 32, C.faint, 9);
 }
 
 function worker(v, w, r, sim) {
@@ -135,7 +167,7 @@ function rabbitmq(v, b, r, sim) {
   v.text('unacked deliveries', ua.x, ua.y + 4, C.text, 12, 600);
   v.mono('released by ack, requeued when the connection closes', ua.x + ua.w, ua.y + 4, C.faint, 9, 'right');
   let y = ua.y + 22;
-  const conns = [...b.conns].filter((c) => c.client.kind !== 'publisher');
+  const conns = [...b.conns].filter((c) => c.client.kind !== 'publisher' && c.client.kind !== 'producer');
   const fit = Math.max(1, Math.floor((r.y + r.h - 120 - y) / 18));
   for (const conn of conns.slice(0, fit)) {
     const n = conn.chan.unacked.size;
@@ -168,7 +200,7 @@ function rabbitmq(v, b, r, sim) {
     const silent = sim.time - conn.lastHeard.server;
     const hb = sim.cfg.heartbeat;
     const frac = hb ? silent / hb : 0;
-    v.mono(conn.client.name, ua.x, yy, C.muted, 10);
+    v.mono(conn.label ?? conn.client.name, ua.x, yy, C.muted, 10);
     v.bar(ua.x + 100, yy - 5, 120, frac, frac > 0.75 ? C.bad : frac > 0.5 ? C.warn : C.good, 4);
     v.mono(`${silent.toFixed(1)}s silent${conn.chan.confirms ? ' · confirms' : ''}`, ua.x + 230, yy, frac > 0.5 ? C.warn : C.faint, 9);
     v.hit({ x: ua.x - 4, y: yy - 11, w: ua.w + 8, h: 15 }, { kind: 'connection', id: `conn:${conn.id}`, conn: conn.id });
@@ -185,4 +217,4 @@ function rabbitmq(v, b, r, sim) {
   }
 }
 
-export const DRAWERS = { publisher, worker, downstream, rabbitmq };
+export const DRAWERS = { producer, worker, downstream, rabbitmq };

@@ -1,7 +1,7 @@
 // A single RabbitMQ 4.4 node with one durable classic queue, reached through the
 // default exchange. Speaks a subset of AMQP 0-9-1 as frames over core/network.
 
-import { tickHeartbeat } from '../amqp/client.js';
+import { tickHeartbeat, heartbeatOf } from '../amqp/client.js';
 
 const FLUSH_INTERVAL = 0.25; // ref: A4
 
@@ -21,7 +21,7 @@ export class RabbitNode {
 
     this.engine.onTick(() => {
       if (!this.up) return;
-      for (const conn of this.conns) tickHeartbeat(this.engine, conn, 'server', this.sim.cfg.heartbeat);
+      for (const conn of this.conns) tickHeartbeat(this.engine, conn, 'server', heartbeatOf(conn, this.sim.cfg));
       for (const q of this.queues.values()) this.dispatch(q);
     });
     this.engine.every(FLUSH_INTERVAL, () => this.flush());
@@ -172,7 +172,8 @@ export class RabbitNode {
     const n = conn.chan.unacked.size;
     for (const { msg, q } of conn.chan.unacked.values()) this.requeue(q, msg, `connection to ${conn.client.name} closed`);
     conn.chan.unacked.clear();
-    this.engine.log(n ? 'warn' : 'info', `broker closed connection from ${conn.client.name} (${reason})${n ? `: ${n} unacked requeued` : ''}`);
+    // pooled producer connections come and go constantly; only log them when something was requeued
+    if (n || conn.client.kind !== 'producer') this.engine.log(n ? 'warn' : 'info', `broker closed connection from ${conn.label ?? conn.client.name} (${reason})${n ? `: ${n} unacked requeued` : ''}`);
   }
 
   // Broker process dies. Its sockets close (ref: RMQ-NODE-CRASH-CLOSES); only persistent

@@ -1,17 +1,21 @@
 // Stack preset: Celery 5.7 + RabbitMQ 4.4 + Redis 8 (see docs/PLAN.md).
-// Phase 2: RabbitMQ node + Celery workers. A plain AMQP publisher stands in for the
-// Celery producer until phase 3; the Redis result backend arrives in phase 5.
+// Phase 3: Celery producers (apply_async) -> RabbitMQ node -> Celery workers.
+// The Redis result backend arrives in phase 5.
 
 import { RabbitNode } from '../rabbitmq/node.js';
-import { Publisher, Downstream } from '../rabbitmq/clients.js';
+import { Downstream } from '../rabbitmq/clients.js';
 import { CeleryWorker } from '../celery/worker.js';
+import { CeleryProducer, RETRY_POLICY } from '../celery/producer.js';
 import { rate } from '../core/sim.js';
+import { heartbeatOf } from '../amqp/client.js';
 
 const defaults = {
-  publisherCount: 2,
+  producerCount: 2,
   publishRate: 2.5,
-  persistent: true,
-  confirms: true,
+  persistent: true, // ref: CEL-DELIVERY-MODE
+  confirms: false, // ref: KOMBU-CONFIRM-PUBLISH
+  publishRetry: true, // ref: CEL-PUBLISH-RETRY
+  poolLimit: 10, // ref: CEL-POOL
   poisonRate: 0,
   poisonKind: 'raise',
   heartbeat: 60, // ref: RMQ-HEARTBEAT, A9
@@ -38,15 +42,15 @@ function build(sim) {
   const c = sim.cfg;
   sim.broker = new RabbitNode(sim);
   sim.downstream = new Downstream(sim);
-  sim.publishers = [];
+  sim.producers = [];
   sim.workers = [];
-  let pubN = 0, wN = 0;
+  let pN = 0, wN = 0;
 
-  sim.find = (id) => [sim.broker, sim.downstream, ...sim.publishers, ...sim.workers].find((x) => x.id === id);
-  sim.addPublisher = () => {
-    const p = new Publisher(sim, `publisher-${++pubN}`);
-    sim.publishers.push(p);
-    p.connect();
+  sim.find = (id) => [sim.broker, sim.downstream, ...sim.producers, ...sim.workers].find((x) => x.id === id);
+  sim.addProducer = () => {
+    const p = new CeleryProducer(sim, `app-${++pN}`);
+    sim.producers.push(p);
+    return p;
   };
   sim.addWorker = () => {
     const w = new CeleryWorker(sim, `worker-${++wN}`);
@@ -68,14 +72,10 @@ function build(sim) {
     active.forEach((w) => w.warmShutdown());
     active.forEach(() => sim.addWorker());
   };
-  sim.setPublisherCount = (n) => {
-    for (let i = sim.publishers.length; i < n; i++) sim.addPublisher();
-    for (const p of sim.publishers.slice(n)) {
-      p.removed = true;
-      p.process = 'dead';
-      p.conn?.close('client', { reason: 'publisher stopped' });
-    }
-    sim.publishers = sim.publishers.slice(0, n);
+  sim.setProducerCount = (n) => {
+    for (let i = sim.producers.length; i < n; i++) sim.addProducer();
+    for (const p of sim.producers.slice(n)) p.stop();
+    sim.producers = sim.producers.slice(0, n);
   };
   sim.spike = (mult, seconds) => {
     sim.rateMultiplier = mult;
@@ -86,7 +86,7 @@ function build(sim) {
     });
   };
 
-  for (let i = 0; i < c.publisherCount; i++) sim.addPublisher();
+  for (let i = 0; i < c.producerCount; i++) sim.addProducer();
   for (let i = 0; i < c.workerCount; i++) sim.addWorker();
 }
 
@@ -179,10 +179,21 @@ const scenarios = [
   },
   {
     id: 'broker-crash',
-    name: 'Broker crash (persistent + confirms)',
-    watch: 'A backlog builds, then the node crashes at t=12s and restarts at t=22s. Persistent messages already flushed to disk survive in the durable queue. Messages from the last flush window (~0.25s) are lost, but they were never confirmed, so a careful publisher knows to resend them. Workers retry the connection with growing waits.',
+    name: 'Broker crash (default producer, no confirms)',
+    watch: 'Celery publishes without publisher confirms by default. The node crashes at t=12s and restarts at t=22s. Persistent messages already on disk survive. Messages still on the wire or not yet flushed (~0.25s window) are lost, and apply_async had already returned for them, so the app never finds out (the "lost" counter). While the node is down, each apply_async is refused, retries 3 times within 0.6s and raises OperationalError, which the app does see.',
     cfg: { publishRate: 5 },
-    refs: ['RMQ-DURABILITY', 'RMQ-CONFIRM-GUARANTEE', 'RMQ-PUBLISH-WHEN-DOWN', 'CEL-RECONNECT', 'A2', 'A10'],
+    refs: ['KOMBU-CONFIRM-PUBLISH', 'RMQ-DURABILITY', 'RMQ-PUBLISH-INTERRUPTION', 'CEL-PUBLISH-RETRY', 'CEL-PUBLISH-ERROR', 'CEL-RECONNECT', 'A2', 'A13'],
+    setup: (sim) => {
+      at(sim, 12, () => sim.broker.crash());
+      at(sim, 22, () => sim.broker.start());
+    },
+  },
+  {
+    id: 'broker-crash-confirms',
+    name: 'Broker crash (confirm_publish on)',
+    watch: 'Same crash with broker_transport_options = {"confirm_publish": True}. Each apply_async now waits for the broker\'s confirm, which comes only after the disk write, so a call takes a network round trip plus the flush and holds its pool connection meanwhile. Messages lost in the crash were never confirmed: their calls see the connection drop, retry, and raise OperationalError. Nothing is lost silently.',
+    cfg: { publishRate: 5, confirms: true },
+    refs: ['KOMBU-CONFIRM-PUBLISH', 'RMQ-CONFIRM-WHEN', 'RMQ-CONFIRM-GUARANTEE', 'CEL-POOL', 'KOMBU-ENSURE', 'CEL-PUBLISH-ERROR', 'A2', 'A13'],
     setup: (sim) => {
       at(sim, 12, () => sim.broker.crash());
       at(sim, 22, () => sim.broker.start());
@@ -200,6 +211,27 @@ const scenarios = [
     },
   },
   {
+    id: 'producer-partition',
+    name: 'Producer partitioned (no confirms)',
+    watch: 'app-1 loses its network to the broker from t=6s to t=36s. Celery clients use no heartbeats, so app-1 does not notice: apply_async keeps writing into the stalled socket and returning success. The messages arrive about 30s late when the network heals. Had the partition outlasted TCP\'s own detection (~11 minutes), they would have been lost without any error.',
+    refs: ['CEL-CLIENT-NO-HEARTBEAT', 'A11', 'RMQ-HEARTBEAT-DISABLED', 'KOMBU-CONFIRM-PUBLISH', 'CEL-POOL'],
+    setup: (sim) => {
+      at(sim, 6, () => sim.producers[0]?.setPartitioned(true));
+      at(sim, 36, () => sim.producers[0]?.setPartitioned(false));
+    },
+  },
+  {
+    id: 'producer-partition-confirms',
+    name: 'Producer partitioned (confirm_publish on)',
+    watch: 'app-1 is partitioned from t=6s to t=36s, now with confirm_publish on and broker_pool_limit=3. Calls already published wait for confirms that cannot arrive and keep their pool connections. The last free slot keeps trying to open a connection: each attempt waits the 5s connect timeout, and after 3 retries (~20s) the call raises OperationalError. Every other call blocks waiting for the pool, so web requests hang. When the network heals, the stalled confirms arrive and the blocked calls drain.',
+    cfg: { confirms: true, poolLimit: 3 },
+    refs: ['KOMBU-CONFIRM-PUBLISH', 'CEL-POOL', 'KOMBU-CONNECT-TIMEOUT', 'CEL-PUBLISH-RETRY', 'CEL-PUBLISH-ERROR', 'A11', 'A12', 'A13'],
+    setup: (sim) => {
+      at(sim, 6, () => sim.producers[0]?.setPartitioned(true));
+      at(sim, 36, () => sim.producers[0]?.setPartitioned(false));
+    },
+  },
+  {
     id: 'spike',
     name: 'Traffic spike',
     watch: 'At t=5s traffic jumps x3 for 25s, beyond the capacity of 4 pool processes. The backlog grows in the queue and drains afterwards. Try adding workers during the spike.',
@@ -209,11 +241,13 @@ const scenarios = [
 ];
 
 const knobs = [
-  { group: 'Publishers (stand-in for Celery producer)' },
-  { label: 'Publishers', min: 0, max: 6, step: 1, get: (s) => s.publishers.length, set: (s, v) => s.setPublisherCount(v) },
-  { key: 'publishRate', label: 'Publish rate (msg/s)', min: 0, max: 20, step: 0.5 },
-  { key: 'persistent', label: 'Persistent messages', bool: true, ref: 'RMQ-DELIVERY-MODE' },
-  { key: 'confirms', label: 'Publisher confirms (on reconnect)', bool: true, ref: 'RMQ-CONFIRM-WHEN' },
+  { group: 'Celery producers (your app)' },
+  { label: 'Producer replicas', min: 0, max: 6, step: 1, get: (s) => s.producers.length, set: (s, v) => s.setProducerCount(v) },
+  { key: 'publishRate', label: 'apply_async calls per second (total)', min: 0, max: 20, step: 0.5 },
+  { key: 'persistent', label: 'task_default_delivery_mode persistent', bool: true, ref: 'CEL-DELIVERY-MODE' },
+  { key: 'confirms', label: 'confirm_publish (new connections)', bool: true, ref: 'KOMBU-CONFIRM-PUBLISH' },
+  { key: 'publishRetry', label: 'task_publish_retry', bool: true, ref: 'CEL-PUBLISH-RETRY' },
+  { key: 'poolLimit', label: 'broker_pool_limit (0 = no pool)', options: [[0, '0 (no pool)'], [1, '1'], [3, '3'], [10, '10 (default)']], num: true, ref: 'CEL-POOL' },
   { key: 'poisonRate', label: 'Poison task rate', min: 0, max: 0.5, step: 0.01, pct: true },
   { key: 'poisonKind', label: 'Poison task', options: [['raise', 'raises an exception'], ['oom', 'gets OOM-killed']] },
   { group: 'RabbitMQ' },
@@ -235,7 +269,6 @@ const knobs = [
   { key: 'latency', label: 'Network latency (s)', min: 0.1, max: 2, step: 0.05, ref: 'A5' },
   { key: 'downstreamLatency', label: 'Downstream latency (s)', min: 0, max: 10, step: 0.1 },
   { key: 'downstreamErrorRate', label: 'Downstream error rate', min: 0, max: 1, step: 0.01, pct: true },
-  { key: 'reconnectInterval', label: 'Publisher reconnect interval (s)', min: 1, max: 30, step: 1, ref: 'RMQ-CLIENT-RECOVERY' },
 ];
 
 const toggle = (on, a, b) => (on ? a : b);
@@ -296,7 +329,7 @@ const inspect = {
     const hb = sim.cfg.heartbeat;
     const unacked = conn.chan ? [...conn.chan.unacked.entries()] : [];
     return {
-      title: `Connection ${conn.client.name} ⇄ ${conn.server.name}`,
+      title: `Connection ${conn.label ?? conn.client.name} ⇄ ${conn.server.name}`,
       explain: 'One AMQP connection (TCP) with one channel. The broker tracks each side separately: after a partition or a lost host, each side only learns of the failure when heartbeats stop arriving. Unacked deliveries on this channel are requeued when the broker closes it.',
       refs: ['RMQ-HEARTBEAT', 'RMQ-DELIVERY-TAGS', 'RMQ-AUTO-REQUEUE', 'RMQ-PREFETCH', 'A5'],
       rows: [
@@ -307,26 +340,35 @@ const inspect = {
         ['Client heard last', `${(sim.time - conn.lastHeard.client).toFixed(1)}s ago`],
         ['Frames in flight', conn.frames.length],
         ['Publisher confirms', conn.chan?.confirms ? 'on' : 'off'],
+        ['Heartbeat', heartbeatOf(conn, sim.cfg) ? `${heartbeatOf(conn, sim.cfg)}s` : 'none (Celery clients use no heartbeat)'],
         ['Unacked delivery tags', unacked.map(([tag]) => tag).join(', ') || 'none'],
       ],
       jobs: unacked.map(([, e]) => e.msg.job),
     };
   },
-  publisher: (sim, ref) => {
+  producer: (sim, ref) => {
     const p = sim.find(ref.id);
     if (!p) return null;
+    const rp = RETRY_POLICY;
+    const pending = p.pool.filter((e) => e.call?.state === 'awaiting confirm');
     return {
-      title: p.name,
-      explain: 'An application process publishing with a plain AMQP client. Phase 3 replaces it with Celery\'s apply_async. With confirms on, the broker acks each publish once it is safely queued; anything unconfirmed when the connection drops has an unknown fate.',
-      refs: ['RMQ-PUBLISH-WHEN-DOWN', 'RMQ-PUBLISH-INTERRUPTION', 'RMQ-CONFIRM-WHEN', 'RMQ-CLIENT-RECOVERY'],
+      title: `Celery producer ${p.name}`,
+      explain: 'Your application process calling apply_async. Each call borrows a connection from the pool (opened on first use), publishes a protocol-2 task message and returns: at once by default, or after the broker\'s confirm with confirm_publish. On a connection error the publish is retried, then OperationalError is raised to your code. Click a pool slot for its connection.',
+      refs: ['CEL-PROTOCOL-V2', 'CEL-POOL', 'KOMBU-LAZY', 'KOMBU-CONFIRM-PUBLISH', 'CEL-PUBLISH-RETRY', 'CEL-PUBLISH-ERROR', 'CEL-CLIENT-NO-HEARTBEAT', 'A11', 'A12', 'A13'],
       rows: [
         ['Status', p.status()],
-        ['Sent', p.stats.sent],
-        ['Failed (no connection)', p.stats.failed],
-        ['Confirmed', p.stats.confirmed],
-        ['Awaiting confirm', p.unconfirmed.size],
-        ['Unconfirmed at disconnect', p.stats.unconfirmedAtDisconnect],
+        ['Pool', `${p.inUse} in use / ${p.pool.length} open / limit ${p.poolLimit || 'none'}`],
+        ['Calls blocked on the pool', p.waiting.length],
+        ['Calls awaiting confirm', pending.length],
+        ['Calls between retries', p.retrying.size],
+        ['apply_async calls', p.stats.calls],
+        ['Returned / confirmed', `${p.stats.returned} / ${p.stats.confirmed}`],
+        ['Publish retries', p.stats.retries],
+        ['OperationalError raised', p.stats.errors],
+        ['Connections opened', p.stats.opened],
+        ['Retry policy', `${rp.maxRetries} retries, ${rp.intervalStart}s +${rp.intervalStep}s, max ${rp.intervalMax}s`],
       ],
+      jobs: [...pending.map((e) => e.call.job), ...p.waiting.map((c) => c.job)],
       actions: [['Kill process', () => p.kill()], ['Host lost', () => p.crashHost()], [toggle(p.partitioned, 'Heal partition', 'Partition'), () => p.setPartitioned(!p.partitioned)]],
     };
   },
@@ -405,7 +447,7 @@ const inspect = {
 export const stack = {
   id: 'celery-rabbitmq-redis',
   name: 'Celery + RabbitMQ + Redis',
-  phase: 'Phase 2: RabbitMQ + Celery workers. Producer is a plain AMQP publisher until phase 3; Redis backend in phase 5.',
+  phase: 'Phase 3: Celery producers, RabbitMQ, Celery workers. Routing is phase 6; Redis result backend phase 5.',
   defaults,
   build,
   scenarios,
@@ -413,7 +455,7 @@ export const stack = {
   inspect,
   globalActions: [['Restart workers (apply settings)', (sim) => sim.rollingRestart()]],
   layout: (sim) => [
-    { w: 0.14, items: sim.publishers },
+    { w: 0.14, items: sim.producers },
     { w: 0.4, items: [sim.broker] },
     { w: 0.3, items: sim.workers },
     { w: 0.16, items: [sim.downstream] },
@@ -446,7 +488,7 @@ export const stack = {
       ['ready', sim.broker.up ? sim.broker.totalReady : '-'],
       ['unacked', sim.broker.totalUnacked],
       ['requeued', c.requeued || 0, c.requeued ? 'warn' : ''],
-      ['publish failed', c.publishFailed || 0, c.publishFailed ? 'bad' : ''],
+      ['apply_async errors', c.publishFailed || 0, c.publishFailed ? 'bad' : ''],
       ['lost', c.lost || 0, c.lost ? 'bad' : ''],
       ['duplicates', c.duplicates || 0, c.duplicates ? 'dup' : ''],
       ['latency', `${avg.toFixed(1)}s`],

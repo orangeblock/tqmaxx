@@ -164,3 +164,4 @@ details.refs a { color: var(--accent); }
 details.refs .assumption { color: var(--warn); }
 details.refs .assumption::after { content: ' (assumption)'; color: var(--muted); }
 #controls > button { margin-top: 6px; }
+#inspector code.body { display: block; font-size: 10px; color: var(--muted); word-break: break-all; }

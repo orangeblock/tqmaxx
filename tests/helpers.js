@@ -1,19 +1,29 @@
 import { createSim } from '../src/core/sim.js';
 import { stack } from '../src/stacks/celery-rabbitmq-redis.js';
-import { Consumer } from '../src/rabbitmq/clients.js';
+import { Consumer, Publisher } from '../src/rabbitmq/clients.js';
 
 // A quiet sim: no traffic, no random errors. Tests add clients and publish by hand.
+// sim.publishers holds plain AMQP publishers (fixtures for broker and worker tests);
+// the stack's own Celery producers are in sim.producers.
 export function quietSim(cfg = {}) {
-  return createSim(stack, {
+  const sim = createSim(stack, {
     id: 'test',
     cfg: {
-      publisherCount: 0, workerCount: 0, publishRate: 0, taskErrorRate: 0, downstreamErrorRate: 0,
+      producerCount: 0, workerCount: 0, reconnectInterval: 5, publishRate: 0, taskErrorRate: 0, downstreamErrorRate: 0,
       downstreamLatency: 0, latency: 0.1, restartDelay: 0,
       // plain AMQP consumer settings (RabbitMQ tests)
       prefetch: 5, ackMode: 'manual', onError: 'requeue',
       ...cfg,
     },
   }, 42);
+  sim.publishers = [];
+  sim.addPublisher = () => {
+    const p = new Publisher(sim, `publisher-${sim.publishers.length + 1}`);
+    sim.publishers.push(p);
+    p.connect();
+    return p;
+  };
+  return sim;
 }
 
 // Plain AMQP consumer: exercises broker semantics without Celery on top.

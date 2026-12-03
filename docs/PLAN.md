@@ -40,8 +40,9 @@ src/
   core/sim.js         builds a sim from a stack preset + scenario; metrics sampler
   amqp/client.js      shared AMQP 0-9-1 client process: heartbeats, reconnect, kill / host loss
   rabbitmq/node.js    broker node: default exchange, durable classic queue, prefetch, acks, crash/recovery
-  rabbitmq/clients.js plain AMQP publisher (replaced by Celery in phase 3); plain consumer kept as a test fixture
+  rabbitmq/clients.js plain AMQP publisher and consumer, kept as test fixtures for raw broker semantics
   celery/worker.js    Celery worker node: main process, reserved requests, prefork pool, acks, shutdowns
+  celery/producer.js  Celery client (apply_async): connection pool, protocol 2 message, publish retry, confirms
   stacks/celery-rabbitmq-redis.js   preset: wiring, defaults, knobs, scenarios, inspectors, charts
   view/flat.js        2D canvas: column layout, connections, frames in flight, picking, zoom/pan
   view/drawers.js     one drawer per component kind
@@ -50,7 +51,7 @@ src/
 tests/                node --test, headless, no dependencies
 ```
 
-Later phases add the Celery producer, `redis/` (result backend, later the broker), and more drawers.
+Later phases add `redis/` (result backend, later the broker), and more drawers.
 
 Contracts:
 
@@ -96,11 +97,14 @@ Each phase ends with something that works in the browser, headless tests for the
 - Not modelled: soft shutdown, `task_acks_on_failure_or_timeout=False`, `worker_enable_prefetch_count_reduction`.
 - UI: zoom/pan on the canvas, collapsible side panels, and clickable sub-components (exchange, queue, connection rows, reserved area, pool processes).
 
-### Phase 3: Celery producer
-- `apply_async`: message protocol v2 headers (id, task, retries, eta, expires, root/parent ids).
-- Producer connection pool and `task_publish_retry` policy.
-- Publisher confirms on vs off, and what is lost without them.
+### Phase 3: Celery producer (done; see semantics.md for what is modelled)
+- `apply_async`: message protocol v2 properties, headers and body, shown in the message inspector. `root_id`/`parent_id` stay unset until workflows (phase 9): the docs don't say what a client sets them to.
+- Producer connection pool (`broker_pool_limit`, lazy connections, callers block when exhausted) and the default `task_publish_retry` policy, ending in `OperationalError`.
+- Publisher confirms (`confirm_publish`, off by default) on vs off: silent loss without them, a slower call that holds its pool connection with them.
+- Producer connections have no heartbeats (A11), so a partitioned producer goes unnoticed.
 - Producer replicas, as a first scaling knob.
+- Still publishes to queue "tasks" via the default exchange; Celery's "celery" exchange/queue arrive with routing in phase 6.
+- Not modelled: custom retry policies and `retry_errors`, compression, nacks (`MessageNacked`), `broker_pool_acquire_timeout`.
 
 ### Phase 4: Retries, ETA, expiry
 - `self.retry` / `autoretry_for` with backoff and jitter, `max_retries`, `default_retry_delay`.

@@ -22,6 +22,9 @@ export function tickHeartbeat(engine, conn, side, timeout) {
   }
 }
 
+// A connection may carry its own negotiated timeout (producers use none); otherwise the setting applies.
+export const heartbeatOf = (conn, cfg) => conn.heartbeat ?? cfg.heartbeat;
+
 export class AmqpClient {
   constructor(sim, kind, name) {
     this.sim = sim;
@@ -34,7 +37,7 @@ export class AmqpClient {
     this.reconnectAt = null;
     this.restartAt = null;
     this.engine.onTick(() => {
-      if (this.conn) tickHeartbeat(this.engine, this.conn, 'client', this.sim.cfg.heartbeat);
+      if (this.conn) tickHeartbeat(this.engine, this.conn, 'client', heartbeatOf(this.conn, this.sim.cfg));
     });
   }
 

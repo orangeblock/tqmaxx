@@ -133,7 +133,7 @@ export class UI {
       if (k.options) {
         input = document.createElement('select');
         input.innerHTML = k.options.map(([v, t]) => `<option value="${v}">${t}</option>`).join('');
-        input.onchange = () => this.setKnob(k, input.value);
+        input.onchange = () => this.setKnob(k, k.num ? Number(input.value) : input.value);
         row.innerHTML = `<span><span>${k.label}${ref}</span></span>`;
       } else if (k.bool) {
         input = document.createElement('input');
@@ -186,7 +186,7 @@ export class UI {
       return;
     }
     if (ref.kind === 'job') {
-      el.innerHTML = `<h3>Message #${ref.job.id}</h3><div class="live"></div>`;
+      el.innerHTML = `<h3>Message #${ref.job.id}</h3><div class="live"></div>${messageHtml(ref.job)}`;
       this.refreshInspector();
       return;
     }
@@ -262,6 +262,18 @@ export class UI {
     this.refreshInspector();
     this.drawCharts();
   }
+}
+
+// The task message as the producer built it. Static, so it is rendered once.
+function messageHtml(j) {
+  if (!j.message) return '';
+  const kv = (rows) => `<table>${rows.map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join('')}</table>`;
+  const fmt = (v) => (v === null ? '<span class="muted">null</span>' : esc(Array.isArray(v) ? JSON.stringify(v) : v));
+  const { properties, headers, body } = j.message;
+  return '<h4>AMQP properties</h4>' + kv(Object.entries(properties).map(([k, v]) => [k, fmt(v)]))
+    + '<h4>Headers (protocol 2)</h4>' + kv(Object.entries(headers).map(([k, v]) => [k, fmt(v)]))
+    + `<h4>Body (args, kwargs, embed)</h4><code class="body">${esc(body)}</code>`
+    + refLinks(['CEL-PROTOCOL-V2', 'CEL-SERIALIZER', 'CEL-DELIVERY-MODE']);
 }
 
 function drawChart(canvas, series, lines, sel) {

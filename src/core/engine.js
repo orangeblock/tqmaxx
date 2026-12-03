@@ -82,7 +82,12 @@ export class Engine {
 
   // Ground truth: the message is gone and nobody will process it.
   lose(job, reason) {
-    if (job.fate === 'lost') return;
+    if (job.fate === 'lost' || job.fate === 'publish failed') return;
+    // The sender is still waiting for a publisher confirm, so it will resend or raise: not a silent loss.
+    if (job.inSender) {
+      this.jobLog(job, `Broker copy gone (${reason}); apply_async still waiting for its confirm`);
+      return;
+    }
     job.fate = 'lost';
     this.count('lost');
     this.jobLog(job, `LOST: ${reason}`);
