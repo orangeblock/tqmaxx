@@ -2,7 +2,7 @@
 
 import { C } from './flat.js';
 
-const MSG = { ready: '#cbd5e1', unacked: '#f5b942', processing: '#4ade80', reserved: '#a78bfa' };
+const MSG = { ready: '#cbd5e1', unacked: '#f5b942', processing: '#4ade80', reserved: '#a78bfa', eta: '#38bdf8' };
 
 // Persistent = filled, transient = hollow, redelivered = amber ring, not yet on disk = faded.
 function msgToken(v, x, y, size, msg, color) {
@@ -65,9 +65,9 @@ function worker(v, w, r, sim) {
   v.box(r, dead ? '#2a1416' : C.panel, stroke);
   v.text(w.name, r.x + 10, r.y + 17, C.text, 12, 600);
   v.mono(w.status(), r.x + 70, r.y + 17, statusColor(w), 10);
-  v.mono(`prefetch ${w.prefetchCount || '∞'} = ${sim.cfg.prefetchMultiplier}×${w.concurrency}`, r.x + r.w - 10, r.y + 17, C.muted, 9, 'right');
+  v.mono(`prefetch ${w.prefetchCount || '∞'} = ${sim.cfg.prefetchMultiplier}×${w.concurrency}${w.scheduled.length ? `+${w.scheduled.length}` : ''}`, r.x + r.w - 10, r.y + 17, w.scheduled.length ? MSG.eta : C.muted, 9, 'right');
   const s = w.stats;
-  v.mono(`${w.acksLate ? 'late' : 'early'} ack${w.slowFactor > 1 ? ` · slow x${w.slowFactor}` : ''} · ok ${s.succeeded} · fail ${s.failed}${s.workerLost ? ` · lost proc ${s.workerLost}` : ''}`, r.x + 10, r.y + 31, C.faint, 9);
+  v.mono(`${w.acksLate ? 'late' : 'early'} ack${w.slowFactor > 1 ? ` · slow x${w.slowFactor}` : ''} · ok ${s.succeeded} · fail ${s.failed}${s.retried ? ` · retry ${s.retried}` : ''}${s.revoked ? ` · revoked ${s.revoked}` : ''}${s.workerLost ? ` · lost proc ${s.workerLost}` : ''}`, r.x + 10, r.y + 31, C.faint, 9);
 
   // prefork pool: one cell per child process
   const top = r.y + 38;
@@ -97,18 +97,19 @@ function worker(v, w, r, sim) {
     v.hit(cell, { kind: 'child', id: `${w.id}#${child.pid}`, worker: w.id, pid: child.pid });
   });
 
-  // reserved: delivered by the broker, waiting in the main process for a free child
+  // reserved (purple) and ETA-held (blue): delivered by the broker, waiting in the main process
   const rx = r.x + 10 + n * (cw + 4) + 6;
   const res = { x: rx, y: top, w: r.x + r.w - 10 - rx, h: ch };
   v.g.strokeStyle = '#3b3358';
   v.g.strokeRect(res.x, res.y, res.w, res.h);
-  v.mono(`reserved ${w.reserved.length}`, res.x + 4, res.y + 9, C.faint, 8);
+  v.mono(`reserved ${w.reserved.length}${w.scheduled.length ? ` · eta ${w.scheduled.length}` : ''}`, res.x + 4, res.y + 9, C.faint, 8);
   const per = Math.max(1, Math.floor((res.w - 8) / 11));
   const rows = Math.max(1, Math.floor((res.h - 14) / 11));
-  w.reserved.slice(0, per * rows).forEach((d, i) => {
-    msgToken(v, res.x + 8 + (i % per) * 11, res.y + 18 + Math.floor(i / per) * 11, 8, d.msg, MSG.reserved);
+  const held = [...w.reserved.map((d) => [d, MSG.reserved]), ...w.scheduled.map((d) => [d, MSG.eta])];
+  held.slice(0, per * rows).forEach(([d, color], i) => {
+    msgToken(v, res.x + 8 + (i % per) * 11, res.y + 18 + Math.floor(i / per) * 11, 8, d.msg, color);
   });
-  if (w.reserved.length > per * rows) v.mono(`+${w.reserved.length - per * rows}`, res.x + res.w - 3, res.y + 9, C.warn, 8, 'right');
+  if (held.length > per * rows) v.mono(`+${held.length - per * rows}`, res.x + res.w - 3, res.y + 9, C.warn, 8, 'right');
   v.hit(res, { kind: 'reserved', id: `${w.id}#reserved`, worker: w.id });
 }
 

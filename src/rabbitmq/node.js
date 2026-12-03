@@ -56,6 +56,15 @@ export class RabbitNode {
         this.engine.log('info', `${conn.client.name} consuming from '${q.name}' (prefetch ${f.prefetch || 'unlimited'}, ${f.autoAck ? 'auto' : 'manual'} ack)`);
         return;
       }
+      // basic.qos on an open channel changes the limit for its consumers (ref: RMQ-PREFETCH, CEL-ETA-PREFETCH)
+      case 'qos':
+        for (const q of this.queues.values()) {
+          const c = q.consumers.find((x) => x.conn === conn);
+          if (!c) continue;
+          c.prefetch = f.prefetch;
+          this.dispatch(q);
+        }
+        return;
       case 'ack':
         return this.settle(conn, f.tag, 'ack');
       case 'reject':

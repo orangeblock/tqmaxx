@@ -21,7 +21,7 @@ These are fixed as part of the phases below. They are listed so nobody builds on
 |---|---|
 | "Visibility timeout" redelivers slow tasks | RabbitMQ has no visibility timeout (that is Redis/SQS). Unacked messages are redelivered when the consumer's **channel or connection closes**: crash, missed heartbeat, network partition. **Verified (phase 1):** since 4.3 the delivery acknowledgement timeout (default 30 min) applies only to quorum queues. |
 | `ack early` = ack on delivery | With `acks_late=False` Celery acks **just before execution**. Messages that are prefetched but not started are still unacked. |
-| Retries wait in a "delayed" area in the broker | `self.retry()` publishes a **new message** with an ETA. Classic queues deliver it to a worker immediately. The worker holds it in memory, unacked, until the ETA (and raises prefetch to make room). Quorum queues may use native delayed delivery (unverified; check in phase 4). |
+| Retries wait in a "delayed" area in the broker | `self.retry()` publishes a **new message** with an ETA. Classic queues deliver it to a worker immediately. The worker holds it in memory, unacked, until the ETA (and raises prefetch to make room). **Verified (phase 4):** with quorum queues the worker cannot raise prefetch, so Celery uses native delayed delivery instead (modelled in phase 7). |
 | Exhausted retries go to a DLQ | By default the task ends in `FAILURE` in the result backend and the message is **acked**. Dead-lettering only happens if a DLX is configured on the queue and the task raises `Reject(requeue=False)`, or on TTL expiry or length overflow. |
 | Worker crash always redelivers (ack late) | There are two cases. If the **worker node** dies, the connection closes and everything unacked is requeued, prefetched messages included. If one **pool child** dies (OOM, hard time limit), the task fails with `WorkerLostError` and is **acked** unless `task_reject_on_worker_lost=True`. |
 | Prefetch = concurrency | Prefetch = `worker_prefetch_multiplier` (default 4) × concurrency. This causes head-of-line blocking behind long tasks, a classic incident. |
@@ -42,7 +42,8 @@ src/
   rabbitmq/node.js    broker node: default exchange, durable classic queue, prefetch, acks, crash/recovery
   rabbitmq/clients.js plain AMQP publisher and consumer, kept as test fixtures for raw broker semantics
   celery/worker.js    Celery worker node: main process, reserved requests, prefork pool, acks, shutdowns
-  celery/producer.js  Celery client (apply_async): connection pool, protocol 2 message, publish retry, confirms
+  celery/producer.js  Celery client (apply_async): protocol 2 message, countdown/expires
+  celery/pool.js      kombu producer pool shared by producers and workers (Task.retry): lazy connections, publish retry, confirms
   stacks/celery-rabbitmq-redis.js   preset: wiring, defaults, knobs, scenarios, inspectors, charts
   view/flat.js        2D canvas: column layout, connections, frames in flight, picking, zoom/pan
   view/drawers.js     one drawer per component kind
@@ -106,11 +107,13 @@ Each phase ends with something that works in the browser, headless tests for the
 - Still publishes to queue "tasks" via the default exchange; Celery's "celery" exchange/queue arrive with routing in phase 6.
 - Not modelled: custom retry policies and `retry_errors`, compression, nacks (`MessageNacked`), `broker_pool_acquire_timeout`.
 
-### Phase 4: Retries, ETA, expiry
-- `self.retry` / `autoretry_for` with backoff and jitter, `max_retries`, `default_retry_delay`.
-- ETA/countdown held in worker memory (prefetch raised), and the classic-queue vs quorum-queue difference.
-- `expires`: tasks revoked when received.
-- Scenarios: retry storm; ETA tasks hoarding worker memory.
+### Phase 4: Retries, ETA, expiry (done; see semantics.md for what is modelled)
+- `self.retry` / `autoretry_for` with backoff and jitter, `max_retries` (-1 = None), `default_retry_delay`, `task_retry_on_worker_lost`. A retry is a new message with the same id and `retries + 1`, published through the worker's own producer pool (A19).
+- ETA/countdown held in worker memory, unacked, with prefetch raised per held task (`qos` frame); `worker_eta_task_limit`.
+- `expires`: revoked (and acked, A14) on receipt, and checked again before the task starts (A16).
+- Scenarios: retry storm, retry with backoff, ETA hoarding, expires, retry on worker lost.
+- Classic queues only. Quorum queues and native delayed delivery move to phase 7.
+- Not modelled: `retry_kwargs`, `throw=False`, `Reject`/`Ignore`, revoking by id (`revoke`), what happens when the retry publish itself fails beyond marking the task FAILURE.
 
 ### Phase 5: Redis result backend
 - `celery-task-meta-<id>` keys; states PENDING / STARTED (`track_started`) / RETRY / SUCCESS / FAILURE.

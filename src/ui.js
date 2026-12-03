@@ -268,10 +268,14 @@ export class UI {
 function messageHtml(j) {
   if (!j.message) return '';
   const kv = (rows) => `<table>${rows.map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join('')}</table>`;
-  const fmt = (v) => (v === null ? '<span class="muted">null</span>' : esc(Array.isArray(v) ? JSON.stringify(v) : v));
+  const fmt = (k, v) => {
+    if (v === null) return '<span class="muted">null</span>';
+    if (k === 'eta' || k === 'expires') return `t=${v.toFixed(1)}s (sim time)`;
+    return esc(Array.isArray(v) ? JSON.stringify(v) : v);
+  };
   const { properties, headers, body } = j.message;
-  return '<h4>AMQP properties</h4>' + kv(Object.entries(properties).map(([k, v]) => [k, fmt(v)]))
-    + '<h4>Headers (protocol 2)</h4>' + kv(Object.entries(headers).map(([k, v]) => [k, fmt(v)]))
+  return '<h4>AMQP properties</h4>' + kv(Object.entries(properties).map(([k, v]) => [k, fmt(k, v)]))
+    + '<h4>Headers (protocol 2)</h4>' + kv(Object.entries(headers).map(([k, v]) => [k, fmt(k, v)]))
     + `<h4>Body (args, kwargs, embed)</h4><code class="body">${esc(body)}</code>`
     + refLinks(['CEL-PROTOCOL-V2', 'CEL-SERIALIZER', 'CEL-DELIVERY-MODE']);
 }

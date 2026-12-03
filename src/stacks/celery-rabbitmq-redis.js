@@ -16,6 +16,8 @@ const defaults = {
   confirms: false, // ref: KOMBU-CONFIRM-PUBLISH
   publishRetry: true, // ref: CEL-PUBLISH-RETRY
   poolLimit: 10, // ref: CEL-POOL
+  countdown: 0, // ref: CEL-ETA
+  expires: 0, // ref: CEL-EXPIRES
   poisonRate: 0,
   poisonKind: 'raise',
   heartbeat: 60, // ref: RMQ-HEARTBEAT, A9
@@ -30,6 +32,14 @@ const defaults = {
   hardTimeLimit: 0,
   maxTasksPerChild: 0,
   maxConnRetries: 100, // ref: CEL-RECONNECT
+  onTaskError: 'fail', // app behaviour: 'fail' | 'retry' (self.retry) | 'autoretry' (autoretry_for)
+  maxRetries: 3, // ref: CEL-MAX-RETRIES (-1 = None, retry forever)
+  defaultRetryDelay: 180, // ref: CEL-RETRY
+  retryBackoff: 0, // ref: CEL-RETRY-BACKOFF (0 = off, n = n, 2n, 4n...)
+  retryBackoffMax: 600, // ref: CEL-RETRY-BACKOFF
+  retryJitter: true, // ref: CEL-RETRY-BACKOFF
+  retryOnWorkerLost: false, // ref: CEL-RETRY-ON-WORKER-LOST
+  etaTaskLimit: 0, // ref: CEL-ETA-LIMIT (0 = no limit)
   taskTime: 0.8,
   taskErrorRate: 0.02,
   restartDelay: 10,
@@ -232,6 +242,51 @@ const scenarios = [
     },
   },
   {
+    id: 'retry-storm',
+    name: 'Retry storm (fixed countdown)',
+    watch: 'The downstream API fails 90% of calls from t=8s to t=28s. Tasks call self.retry(exc=exc) with a 5s countdown (default_retry_delay is 180s; shortened here). Each retry is a new message with the same task id: it goes back to the queue, a worker fetches it at once and holds it in memory until the countdown passes, raising its prefetch to make room. Failed tasks retry in lockstep, hammering the API in waves, and after 3 retries (max_retries) the exception is re-raised: FAILURE.',
+    cfg: { onTaskError: 'retry', defaultRetryDelay: 5, publishRate: 3 },
+    refs: ['CEL-RETRY', 'CEL-MAX-RETRIES', 'CEL-ETA', 'CEL-ETA-PREFETCH', 'A15', 'A19'],
+    setup: (sim) => {
+      at(sim, 8, () => { sim.cfg.downstreamErrorRate = 0.9; sim.engine.log('error', 'Downstream outage'); });
+      at(sim, 28, () => { sim.cfg.downstreamErrorRate = 0; sim.engine.log('info', 'Downstream healthy'); });
+    },
+  },
+  {
+    id: 'retry-backoff',
+    name: 'Retry with backoff + jitter',
+    watch: 'Same outage, now with autoretry_for, retry_backoff=2 (delays up to 2, 4, 8, 16, 32s) and retry_jitter (each delay a random value below that), max_retries=5. Retries spread out instead of arriving in waves, and later attempts wait longer, so most tasks outlast the outage. Every failed attempt still occupies a pool process, so the backlog grows meanwhile. Set max_retries to -1 (None) to retry until the API heals.',
+    cfg: { onTaskError: 'autoretry', retryBackoff: 2, maxRetries: 5, publishRate: 3 },
+    refs: ['CEL-AUTORETRY', 'CEL-RETRY-BACKOFF', 'CEL-MAX-RETRIES', 'CEL-RETRY'],
+    setup: (sim) => {
+      at(sim, 8, () => { sim.cfg.downstreamErrorRate = 0.9; sim.engine.log('error', 'Downstream outage'); });
+      at(sim, 28, () => { sim.cfg.downstreamErrorRate = 0; sim.engine.log('info', 'Downstream healthy'); });
+    },
+  },
+  {
+    id: 'eta-hoarding',
+    name: 'ETA tasks held in worker memory',
+    watch: 'Every task is sent with countdown=30. Workers fetch them at once and hold them, unacked, raising their prefetch count by one per held task: the queue stays empty while the workers\' ETA lists grow (they would use RAM in a real worker). At t=20s worker-1 is killed: everything it held goes back to the queue and worker-2 takes it all. Set worker_eta_task_limit to cap how many a worker holds.',
+    cfg: { countdown: 30, publishRate: 3, restartDelay: 30 },
+    refs: ['CEL-ETA', 'CEL-ETA-PREFETCH', 'CEL-ETA-LIMIT', 'RMQ-AUTO-REQUEUE', 'A18'],
+    setup: (sim) => at(sim, 20, () => w(sim, 0)?.kill()),
+  },
+  {
+    id: 'expires',
+    name: 'Expired tasks revoked under backlog',
+    watch: 'Tasks are sent with expires=10. A x4 traffic spike from t=5s builds a backlog, so many tasks wait in the queue longer than 10s. A worker that receives an expired task marks it REVOKED without running it, and its message is acked. The backlog drains faster, but those tasks never run.',
+    cfg: { expires: 10 },
+    refs: ['CEL-EXPIRES', 'A14', 'A16'],
+    setup: (sim) => at(sim, 5, () => sim.spike(4, 25)),
+  },
+  {
+    id: 'retry-worker-lost',
+    name: 'OOM + task_retry_on_worker_lost',
+    watch: 'The memory hogs from the OOM scenarios, now with task_retry_on_worker_lost (Celery 5.7). A killed task is sent again like Task.retry after default_retry_delay (5s here), counting against max_retries (3). Unlike task_reject_on_worker_lost, the loop ends: after 3 retries the task fails.',
+    cfg: { poisonRate: 0.05, poisonKind: 'oom', acksLate: true, retryOnWorkerLost: true, defaultRetryDelay: 5 },
+    refs: ['CEL-RETRY-ON-WORKER-LOST', 'CEL-WORKER-LOST', 'CEL-MAX-RETRIES'],
+  },
+  {
     id: 'spike',
     name: 'Traffic spike',
     watch: 'At t=5s traffic jumps x3 for 25s, beyond the capacity of 4 pool processes. The backlog grows in the queue and drains afterwards. Try adding workers during the spike.',
@@ -248,6 +303,8 @@ const knobs = [
   { key: 'confirms', label: 'confirm_publish (new connections)', bool: true, ref: 'KOMBU-CONFIRM-PUBLISH' },
   { key: 'publishRetry', label: 'task_publish_retry', bool: true, ref: 'CEL-PUBLISH-RETRY' },
   { key: 'poolLimit', label: 'broker_pool_limit (0 = no pool)', options: [[0, '0 (no pool)'], [1, '1'], [3, '3'], [10, '10 (default)']], num: true, ref: 'CEL-POOL' },
+  { key: 'countdown', label: 'countdown on new tasks (s, 0 = none)', min: 0, max: 120, step: 1, ref: 'CEL-ETA' },
+  { key: 'expires', label: 'expires on new tasks (s, 0 = none)', min: 0, max: 120, step: 1, ref: 'CEL-EXPIRES' },
   { key: 'poisonRate', label: 'Poison task rate', min: 0, max: 0.5, step: 0.01, pct: true },
   { key: 'poisonKind', label: 'Poison task', options: [['raise', 'raises an exception'], ['oom', 'gets OOM-killed']] },
   { group: 'RabbitMQ' },
@@ -262,6 +319,16 @@ const knobs = [
   { key: 'softTimeLimit', label: 'task_soft_time_limit (s, 0 = none)', min: 0, max: 20, step: 0.5, ref: 'CEL-TIME-LIMITS' },
   { key: 'hardTimeLimit', label: 'task_time_limit (s, 0 = none)', min: 0, max: 30, step: 0.5, ref: 'CEL-TIME-LIMITS' },
   { key: 'maxTasksPerChild', label: 'worker_max_tasks_per_child (0 = none)', min: 0, max: 50, step: 1, ref: 'CEL-MAX-TASKS-PER-CHILD' },
+  { key: 'etaTaskLimit', label: 'worker_eta_task_limit (0 = none)', min: 0, max: 50, step: 1, ref: 'CEL-ETA-LIMIT' },
+  { key: 'retryOnWorkerLost', label: 'task_retry_on_worker_lost', bool: true, ref: 'CEL-RETRY-ON-WORKER-LOST' },
+  { group: 'Task code: on exception' },
+  { key: 'onTaskError', label: 'When the task raises', options: [['fail', 'let it fail'], ['retry', 'self.retry(exc=exc)'], ['autoretry', 'autoretry_for=(Exception,)']], ref: 'CEL-RETRY' },
+  { key: 'maxRetries', label: 'max_retries (-1 = None, forever)', min: -1, max: 10, step: 1, ref: 'CEL-MAX-RETRIES' },
+  { key: 'defaultRetryDelay', label: 'default_retry_delay (s)', min: 0, max: 180, step: 1, ref: 'CEL-RETRY' },
+  { key: 'retryBackoff', label: 'retry_backoff (0 = off; autoretry only)', min: 0, max: 10, step: 1, ref: 'CEL-RETRY-BACKOFF' },
+  { key: 'retryBackoffMax', label: 'retry_backoff_max (s)', min: 1, max: 600, step: 1, ref: 'CEL-RETRY-BACKOFF' },
+  { key: 'retryJitter', label: 'retry_jitter', bool: true, ref: 'CEL-RETRY-BACKOFF' },
+  { group: 'Work' },
   { key: 'taskTime', label: 'Mean task work time (s)', min: 0.1, max: 10, step: 0.1 },
   { key: 'taskErrorRate', label: 'Task error rate', min: 0, max: 1, step: 0.01, pct: true },
   { key: 'restartDelay', label: 'Supervisor restart delay (s, 0 = never)', min: 0, max: 60, step: 1 },
@@ -378,17 +445,20 @@ const inspect = {
     return {
       title: `Celery ${wk.name}`,
       explain: 'The main process holds the broker connection and the reserved (prefetched) tasks. A prefork pool of child processes executes them. Click a pool process or the reserved area for details.',
-      refs: ['CEL-CONCURRENCY', 'CEL-PREFETCH', 'CEL-RESERVED', 'CEL-ACK-EARLY', 'CEL-ACK-LATE', 'CEL-KILL', 'CEL-RECONNECT', 'A6'],
+      refs: ['CEL-CONCURRENCY', 'CEL-PREFETCH', 'CEL-RESERVED', 'CEL-ACK-EARLY', 'CEL-ACK-LATE', 'CEL-KILL', 'CEL-RECONNECT', 'CEL-ETA-PREFETCH', 'CEL-RETRY', 'A6', 'A19'],
       rows: [
         ['Status', wk.status()],
         ['Concurrency', `${wk.concurrency} (prefork)`],
-        ['Prefetch count', `${wk.prefetchCount || 'unlimited'} = ${sim.cfg.prefetchMultiplier} × ${wk.concurrency}`],
+        ['Prefetch count', `${wk.prefetchCount || 'unlimited'} = ${sim.cfg.prefetchMultiplier} × ${wk.concurrency}${wk.scheduled.length ? ` + ${wk.scheduled.length} ETA` : ''}${sim.cfg.etaTaskLimit ? ` (cap ${sim.cfg.etaTaskLimit})` : ''}`],
+        ['ETA tasks held', wk.scheduled.length],
         ['Acks', wk.acksLate ? 'late (after execution)' : 'early (before execution)'],
         ['Reserved', wk.reserved.length],
         ['Executing', wk.children.filter((ch) => ch.task).length],
         ['Succeeded / failed', `${wk.stats.succeeded} / ${wk.stats.failed}`],
         ['WorkerLost / time limit', `${wk.stats.workerLost} / ${wk.stats.timeLimit}`],
         ['Acks impossible (channel gone)', wk.stats.ackFailed],
+        ['Retried / revoked', `${wk.stats.retried} / ${wk.stats.revoked}`],
+        ['Retry publish pool', `${wk.publisher.inUse} in use / ${wk.publisher.slots.length} open`],
       ],
       knobs: [['Slowdown factor', 'slowFactor', 1, 20, 0.5, (v) => `x${v}`]],
       target: wk,
@@ -424,11 +494,16 @@ const inspect = {
     const wk = sim.find(ref.worker);
     if (!wk) return null;
     return {
-      title: `${wk.name} · reserved tasks`,
-      explain: 'Messages the broker has delivered (prefetched) that wait in the worker\'s main process for a free pool process. They are unacked at the broker, so if this worker dies they are redelivered elsewhere. Meanwhile other workers cannot have them.',
-      refs: ['CEL-RESERVED', 'CEL-PREFETCH', 'RMQ-AUTO-REQUEUE', 'A3'],
-      rows: [['Reserved', wk.reserved.length], ['Prefetch count', wk.prefetchCount || 'unlimited']],
-      jobs: wk.reserved.map((r) => r.msg.job),
+      title: `${wk.name} · reserved and ETA tasks`,
+      explain: 'Messages the broker has delivered (prefetched) that wait in the worker\'s main process. Reserved tasks wait for a free pool process. ETA tasks (countdown or a retry) wait for their time; each one raises the prefetch count by one so the worker keeps receiving other work. All are unacked at the broker, so if this worker dies they are redelivered elsewhere.',
+      refs: ['CEL-RESERVED', 'CEL-PREFETCH', 'CEL-ETA', 'CEL-ETA-PREFETCH', 'CEL-ETA-LIMIT', 'RMQ-AUTO-REQUEUE', 'A3', 'A18'],
+      rows: [
+        ['Reserved', wk.reserved.length],
+        ['ETA held', wk.scheduled.length],
+        ['Next ETA', wk.scheduled.length ? `in ${(Math.min(...wk.scheduled.map((r) => r.eta)) - sim.time).toFixed(1)}s` : '-'],
+        ['Prefetch count', wk.prefetchCount || 'unlimited'],
+      ],
+      jobs: [...wk.reserved, ...wk.scheduled].map((r) => r.msg.job),
     };
   },
   downstream: (sim) => ({
@@ -447,7 +522,7 @@ const inspect = {
 export const stack = {
   id: 'celery-rabbitmq-redis',
   name: 'Celery + RabbitMQ + Redis',
-  phase: 'Phase 3: Celery producers, RabbitMQ, Celery workers. Routing is phase 6; Redis result backend phase 5.',
+  phase: 'Phase 4: retries, ETA, expiry. Next: Redis result backend.',
   defaults,
   build,
   scenarios,
@@ -465,6 +540,9 @@ export const stack = {
       ready: sim.broker.up ? sim.broker.totalReady : 0,
       unacked: sim.broker.totalUnacked,
       reserved: sim.workers.reduce((a, x) => a + x.reserved.length, 0),
+      scheduled: sim.workers.reduce((a, x) => a + x.scheduled.length, 0),
+      retried: rate(now, last, 'retried'),
+      revoked: rate(now, last, 'revoked'),
       published: rate(now, last, 'published'),
       completed: rate(now, last, 'completed'),
       failed: rate(now, last, 'failed') + rate(now, last, 'workerLost'),
@@ -473,8 +551,8 @@ export const stack = {
     };
   },
   charts: [
-    { title: 'Messages', lines: [['ready', '#cbd5e1', 'ready'], ['unacked', '#f5b942', 'unacked'], ['reserved', '#a78bfa', 'reserved in workers']] },
-    { title: 'Per second', lines: [['published', '#4ea1ff', 'published'], ['completed', '#2dd4bf', 'success'], ['failed', '#fb7185', 'failure'], ['requeued', '#ff8a3d', 'requeued'], ['lost', '#ef4444', 'lost + failed publish']] },
+    { title: 'Messages', lines: [['ready', '#cbd5e1', 'ready'], ['unacked', '#f5b942', 'unacked'], ['reserved', '#a78bfa', 'reserved in workers'], ['scheduled', '#38bdf8', 'ETA held in workers']] },
+    { title: 'Per second', lines: [['published', '#4ea1ff', 'published'], ['completed', '#2dd4bf', 'success'], ['failed', '#fb7185', 'failure'], ['requeued', '#ff8a3d', 'requeued'], ['retried', '#38bdf8', 'retried'], ['revoked', '#94a3b8', 'revoked'], ['lost', '#ef4444', 'lost + failed publish']] },
   ],
   headline(sim) {
     const c = sim.engine.counts;
@@ -488,6 +566,8 @@ export const stack = {
       ['ready', sim.broker.up ? sim.broker.totalReady : '-'],
       ['unacked', sim.broker.totalUnacked],
       ['requeued', c.requeued || 0, c.requeued ? 'warn' : ''],
+      ['retried', c.retried || 0, c.retried ? 'warn' : ''],
+      ['revoked', c.revoked || 0, c.revoked ? 'warn' : ''],
       ['apply_async errors', c.publishFailed || 0, c.publishFailed ? 'bad' : ''],
       ['lost', c.lost || 0, c.lost ? 'bad' : ''],
       ['duplicates', c.duplicates || 0, c.duplicates ? 'dup' : ''],
