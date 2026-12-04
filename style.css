@@ -146,15 +146,17 @@ body.no-right { grid-template-columns: var(--lw) 1fr 0; }
 body.no-left.no-right { grid-template-columns: 0 1fr 0; }
 body.no-left #left, body.no-right #right { display: none; }
 
-/* Tabs on each drawer's inner edge, centred on its height; they stay at the window edge when it is closed. */
+/* Small tabs on each drawer's inner edge, near the top of the canvas just below the zoom
+   buttons; they stay at the window edge when the drawer is closed. */
 .edge-toggle {
-  grid-row: 2 / 4;
-  align-self: center;
+  grid-row: 2;
+  align-self: start;
+  margin-top: 40px;
   z-index: 5;
-  width: 22px;
-  height: 72px;
+  width: 18px;
+  height: 64px;
   padding: 0;
-  font-size: 16px;
+  font-size: 14px;
   line-height: 1;
   color: var(--muted);
   background: var(--panel);

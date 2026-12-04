@@ -1043,9 +1043,9 @@ export const stack = {
     return taskId(job) ? [['AsyncResult.revoke()', () => sim.revoke([job])]] : [];
   },
   layout: (sim) => [
-    { w: 0.16, items: [...sim.producers, ...sim.beats] },
-    { w: 0.37, items: [sim.broker, sim.redis], split: [0.6, 0.4] },
-    { w: 0.3, items: sim.workers },
+    { w: 0.18, items: [...sim.producers, ...sim.beats] },
+    { w: 0.36, items: [sim.broker, sim.redis], split: [0.6, 0.4] },
+    { w: 0.29, items: sim.workers },
     { w: 0.17, items: [sim.autoscaler, sim.downstream].filter(Boolean) },
   ],
   sample(sim, now, last) {

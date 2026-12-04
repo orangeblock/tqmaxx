@@ -1,7 +1,7 @@
 // 2D canvas renderer. Lays out the stack's columns, asks a per-kind drawer to paint
 // each component, then draws connections and the frames travelling on them.
 
-import { DRAWERS, INNER } from './drawers.js';
+import { DRAWERS, FIXED, INNER, SIZE } from './drawers.js';
 import { heartbeatOf } from '../amqp/client.js';
 
 // The logical canvas grows with the container so the diagram fills it at 1:1 text size;
@@ -11,6 +11,8 @@ const MIN_H = 520;
 const GUTTER = 44;
 // Text smaller than this on screen is skipped rather than drawn illegibly.
 const MIN_SCREEN_TEXT = 6.5;
+// Where a column taller than the view starts, clear of the zoom buttons.
+const SCROLL_TOP = 40;
 
 export const C = {
   bg: '#0f1218', panel: '#161b25', panel2: '#1b2230', inset: '#11161f', line: '#2a3242', text: '#d6dce6',
@@ -75,18 +77,31 @@ export class FlatView {
     this.ty = sy - ly * this.scale;
   }
 
-  // Wheel zooms at the cursor, drag pans, double-click fits; a drag is not a click.
+  // Wheel scrolls, drag pans, double-click fits; a drag is not a click.
   bindPointer() {
     const cv = this.canvas;
     const local = (e) => {
       const b = cv.getBoundingClientRect();
       return [e.clientX - b.left, e.clientY - b.top];
     };
+    // Wheel scrolls; ctrl/cmd + wheel (and trackpad pinch, which sets ctrlKey) zooms at the cursor.
     cv.addEventListener('wheel', (e) => {
       e.preventDefault();
-      // deltaMode 1 = lines (Firefox mouse wheel); clamp so one wheel notch is at most ~1.5x
-      const dy = Math.max(-100, Math.min(100, e.deltaMode === 1 ? e.deltaY * 33 : e.deltaY));
-      this.zoomAt(Math.exp(-dy * 0.004), ...local(e));
+      // deltaMode 1 = lines (Firefox mouse wheel)
+      const k = e.deltaMode === 1 ? 33 : 1;
+      if (e.ctrlKey || e.metaKey) {
+        // clamp so one wheel notch is at most ~1.5x
+        const dy = Math.max(-100, Math.min(100, e.deltaY * k));
+        this.zoomAt(Math.exp(-dy * 0.004), ...local(e));
+      } else {
+        this.tx -= e.deltaX * k;
+        this.ty -= e.deltaY * k;
+        // at fit, vertical scrolling stops at the diagram's top and bottom; dragging is free
+        if (this.zoom === 1 && this.contentH) {
+          const viewH = cv.clientHeight;
+          this.ty = Math.max(Math.min(6, viewH - 6 - this.contentH * this.scale), Math.min(6, this.ty));
+        }
+      }
     }, { passive: false });
     let drag = null;
     cv.addEventListener('pointerdown', (e) => {
@@ -134,17 +149,17 @@ export class FlatView {
     this.hits = [];
     this.tokenHits = [];
     this.connHits = [];
+    this.selectedRects = [];
     this.ports = new Map();
     this.inner = new Map();
 
     const rects = this.layout(sim);
     this.rects = rects;
+    const viewH = this.canvas.height / this.dpr;
     // connections underneath components
     const conns = sim.network.connections;
-    for (const [comp, r] of rects) {
-      this.ports.set(comp.id, portFor(comp, r));
-      if (INNER[comp.kind]) this.inner.set(comp.id, INNER[comp.kind](comp, r));
-    }
+    for (const [comp, r] of rects) this.ports.set(comp.id, portFor(comp, r));
+    for (const [comp, r] of rects) if (INNER[comp.kind]) this.inner.set(comp.id, INNER[comp.kind](comp, r, this));
     for (const conn of conns) this.drawConnection(conn, rects);
     for (const [comp, r] of rects) {
       // parent first so hits registered by the drawer (queue, pool process...) win
@@ -152,41 +167,81 @@ export class FlatView {
       DRAWERS[comp.kind](this, comp, r, sim);
     }
     for (const conn of conns) this.drawFrames(conn, rects);
+    this.drawSelection();
+    this.drawScrollbar(viewH);
   }
 
+  // A thin thumb on the right edge when the diagram is taller than the view.
+  drawScrollbar(viewH) {
+    const full = this.contentH * this.scale;
+    if (this.zoom !== 1 || full <= viewH - 12) return;
+    const g = this.g;
+    g.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    const h = Math.max(30, (viewH * viewH) / full);
+    const y = Math.max(0, Math.min(1, (6 - this.ty) / (full - viewH + 12))) * (viewH - h);
+    g.fillStyle = C.wire;
+    g.beginPath();
+    g.roundRect(this.canvas.width / this.dpr - 6, y, 4, h, 2);
+    g.fill();
+  }
+
+  // Columns side by side. Each item gets its column share but never less than its kind's
+  // minimum height; when a column needs more than the view, the canvas grows and scrolls.
   layout(sim) {
     const cols = sim.stack.layout(sim);
-    const W = this.W, H = this.H;
-    const usable = W - GUTTER * (cols.length - 1) - 20;
-    const rects = new Map();
-    let x = 10;
-    for (const col of cols) {
+    const usable = this.W - GUTTER * (cols.length - 1) - 20;
+    const gap = 14;
+    const plan = cols.map((col) => {
       const w = usable * col.w;
-      const n = col.items.length;
-      const gap = 14;
+      return { col, w, mins: col.items.map((item) => SIZE[item.kind]?.(item, w) ?? 0) };
+    });
+    const heights = ({ col, mins }, H) => {
+      const n = mins.length;
       const free = H - 20 - gap * (n - 1);
       // split: fixed shares of the column height; otherwise equal rows of at most 170
-      const hs = col.items.map((_, i) => (col.split ? free * col.split[i] : Math.min(170, free / Math.max(n, 1))));
-      const total = hs.reduce((a, b) => a + b, 0) + (n - 1) * gap;
-      let y = (H - total) / 2;
-      col.items.forEach((item, i) => {
-        rects.set(item, { x, y, w, h: hs[i] });
+      let hs = mins.map((m, i) => (FIXED.has(col.items[i].kind) ? m
+        : Math.max(m, col.split ? free * col.split[i] : Math.min(170, free / Math.max(n, 1)))));
+      // items above their minimum give back height before the column overflows
+      const over = hs.reduce((a, b) => a + b, 0) - free;
+      const slack = hs.map((h, i) => h - mins[i]);
+      const totalSlack = slack.reduce((a, b) => a + b, 0);
+      if (over > 0 && totalSlack > 0) hs = hs.map((h, i) => h - slack[i] * Math.min(1, over / totalSlack));
+      return hs;
+    };
+    // shares are of the view's height, so a tall column does not stretch the others
+    const all = plan.map((p) => heights(p, this.H));
+    const totals = all.map((hs) => hs.reduce((a, b) => a + b, 0) + gap * (hs.length - 1));
+    const fits = (t) => t + 20 <= this.H;
+    this.contentH = Math.max(this.H, ...totals.map((t) => (fits(t) ? 0 : t + SCROLL_TOP + 10)));
+    const rects = new Map();
+    let x = 10;
+    plan.forEach((p, c) => {
+      const hs = all[c];
+      // a column that fits is centred in the view; a taller one starts below the zoom buttons
+      let y = fits(totals[c]) ? (this.H - totals[c]) / 2 : SCROLL_TOP;
+      p.col.items.forEach((item, i) => {
+        rects.set(item, { x, y, w: p.w, h: hs[i] });
         y += hs[i] + gap;
       });
-      x += w + GUTTER;
-    }
+      x += p.w + GUTTER;
+    });
     return rects;
   }
 
   // Where a connection meets its server. On a node with an inner layout (RabbitMQ), a
-  // publisher's line ends at the exchange it publishes to and a consumer's at the queue it
-  // consumes from; a frame naming an exchange or queue travels to that one.
+  // publisher's line ends at the exchange it publishes to and a consumer's at its row in the
+  // queue it consumes from; a frame naming an exchange or queue travels to that one.
   serverPort(conn, rects, frame = null) {
     const b = rects.get(conn.server);
     const client = this.ports.get(conn.client.id);
     if (!b || !client) return null;
     const left = client[0] < b.x;
     const inner = this.inner.get(conn.server.id);
+    const rows = !left && inner?.consumers.get(conn);
+    if (rows) {
+      const row = (frame?.queue && rows.get(frame.queue)) ?? rows.values().next().value;
+      return [row.x + row.w, row.y + row.h / 2];
+    }
     const t = inner && this.innerTarget(inner, conn, frame, left);
     if (t) return [left ? t.x : t.x + t.w, t.y + Math.min(t.h / 2, 19)];
     const y = Math.max(b.y + 30, Math.min(b.y + b.h - 20, client[1]));
@@ -247,13 +302,23 @@ export class FlatView {
     }
   }
 
+  // Stalled frames queue up at the sender, one token apart, up to 40% of the line; the rest
+  // are counted above the sender's end of the line.
   drawFrames(conn, rects) {
-    conn.frames.forEach((f, i) => {
+    const stalled = conn.partitioned || conn.hostGone;
+    const queued = { client: 0, server: 0 };
+    const hidden = { client: 0, server: 0 };
+    conn.frames.forEach((f) => {
       const ends = this.endpoints(conn, rects, f.frame);
       if (!ends) return;
       const from = ends[f.from], to = ends[conn.peer(f.from)];
-      // stalled frames pile up at the sender
-      const t = conn.partitioned || conn.hostGone ? Math.min(0.12, i * 0.01) : Math.min(1, f.t);
+      let t = Math.min(1, f.t);
+      if (stalled) {
+        const step = 12 / Math.max(1, Math.hypot(to[0] - from[0], to[1] - from[1]));
+        const k = queued[f.from]++;
+        if ((k + 1) * step > 0.4) { hidden[f.from]++; return; }
+        t = (k + 0.5) * step;
+      }
       const [x, y] = bez(from, to, t);
       const job = f.frame.msg?.job ?? null;
       const style = FRAME_STYLE[f.frame.type];
@@ -261,6 +326,14 @@ export class FlatView {
       else if (job) this.token(x, y, 9, C.frame, job);
       else this.token(x, y, 7, C.control, null, { shape: 'diamond' });
     });
+    for (const side of ['client', 'server']) {
+      if (!hidden[side]) continue;
+      const ends = this.endpoints(conn, rects);
+      if (!ends) continue;
+      const from = ends[side], to = ends[conn.peer(side)];
+      const away = to[0] >= from[0];
+      this.mono(`+${hidden[side]} more`, from[0] + (away ? 4 : -4), from[1] - 8, C.muted, 10, away ? 'left' : 'right');
+    }
   }
 
   // ---------- primitives used by drawers ----------
@@ -362,12 +435,19 @@ export class FlatView {
 
   hit(r, ref) {
     this.hits.push({ r, ref });
-    if (this.selected && this.selected.id === ref.id) {
-      const g = this.g;
+    if (this.selected && this.selected.id === ref.id) this.selectedRects.push(r);
+  }
+
+  // Drawn last so neighbours painted after the selected part cannot cover it. One part can
+  // appear in several places, e.g. a connection's consumer row in each queue.
+  drawSelection() {
+    const g = this.g;
+    g.strokeStyle = C.accent;
+    g.lineWidth = 2;
+    g.setLineDash([]);
+    for (const r of this.selectedRects) {
       g.beginPath();
       g.roundRect(r.x - 4, r.y - 4, r.w + 8, r.h + 8, 10);
-      g.strokeStyle = C.accent;
-      g.lineWidth = 2;
       g.stroke();
     }
   }

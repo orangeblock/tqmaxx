@@ -7,6 +7,6 @@ Stack modelled: **Celery 5.7 + RabbitMQ 4.4 + Redis 8**, built up phase by phase
 Plain ES modules, no build step, so it can be served by GitHub Pages as-is.
 
 ```bash
-python3 -m http.server 5173   # then open http://localhost:5173
+python3 scripts/serve.py 5173   # then open http://localhost:5173
 node --test                   # headless tests, one per documented rule
 ```

@@ -4,7 +4,7 @@
     {
       "name": "tq",
       "runtimeExecutable": "python3",
-      "runtimeArgs": ["-m", "http.server", "5173"],
+      "runtimeArgs": ["scripts/serve.py", "5173"],
       "port": 5173
     }
   ]
