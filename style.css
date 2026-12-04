@@ -20,6 +20,7 @@
 body {
   margin: 0;
   height: 100vh;
+  height: 100dvh;
   display: grid;
   --lw: clamp(240px, 20vw, 290px);
   --rw: clamp(260px, 22vw, 320px);
@@ -211,7 +212,7 @@ body.no-left #left, body.no-right #right, body.no-bottom footer { display: none;
 #toggle-right { grid-column: 2; justify-self: end; border-right: none; border-radius: 6px 0 0 6px; }
 #zoom { position: absolute; top: 8px; right: 30px; display: flex; gap: 4px; align-items: center; z-index: 2; }
 #zoom button { min-width: 28px; padding: 2px 8px; }
-#view canvas { display: block; }
+#view canvas { display: block; touch-action: none; }
 
 /* Two columns of sections; scrolls if the canvas is still too short to show it all. */
 #legend {
@@ -310,3 +311,9 @@ details.refs a { color: var(--accent); }
 details.refs .assumption { color: var(--warn); }
 #inspector code.body { display: block; font-size: 10px; color: var(--muted); word-break: break-all; }
 #inspector table.grid td:last-child { white-space: nowrap; }
+
+/* Phones are not a target; this only keeps the page usable. */
+@media (max-width: 600px) {
+  header { flex-wrap: wrap; gap: 8px; }
+  #stats { gap: 12px; margin-left: 0; }
+}

@@ -50,9 +50,12 @@ export class UI {
       ['#toggle-bottom', 'no-bottom', 'charts', '▾', '▴'],
     ];
     this.drawers = {};
+    const narrow = matchMedia('(max-width: 600px)');
     for (const [id, cls, what, close, open] of drawers) {
       const btn = $(id);
       const set = (shown) => {
+        // a narrow screen has room for only one side pane
+        if (shown && narrow.matches && cls !== 'no-bottom') this.drawers[cls === 'no-left' ? 'no-right' : 'no-left'](false);
         document.body.classList.toggle(cls, !shown);
         btn.textContent = shown ? close : open;
         btn.title = `${shown ? 'Hide' : 'Show'} ${what}`;
@@ -61,6 +64,7 @@ export class UI {
       btn.onclick = () => set(document.body.classList.contains(cls));
       this.drawers[cls] = set;
     }
+    if (narrow.matches) this.drawers['no-left'](false);
     const key = $('#key-toggle');
     key.onclick = () => {
       const legend = $('#legend');

@@ -13,6 +13,8 @@ const GUTTER = 44;
 const MIN_SCREEN_TEXT = 6.5;
 // Where a column taller than the view starts, clear of the zoom buttons.
 const SCROLL_TOP = 40;
+// Tallest a split column (broker over Redis) is stretched; its contents' minimums can exceed it.
+const SPLIT_MAX_H = 440;
 
 export const C = {
   bg: '#0f1218', panel: '#161b25', panel2: '#1b2230', inset: '#11161f', line: '#2a3242', text: '#d6dce6',
@@ -201,7 +203,7 @@ export class FlatView {
       const free = H - 20 - gap * (n - 1);
       // split: fixed shares of the column height; otherwise equal rows of at most 170
       let hs = mins.map((m, i) => (FIXED.has(col.items[i].kind) ? m
-        : Math.max(m, col.split ? free * col.split[i] : Math.min(170, free / Math.max(n, 1)))));
+        : Math.max(m, col.split ? Math.min(free, SPLIT_MAX_H - gap * (n - 1)) * col.split[i] : Math.min(170, free / Math.max(n, 1)))));
       // items above their minimum give back height before the column overflows
       const over = hs.reduce((a, b) => a + b, 0) - free;
       const slack = hs.map((h, i) => h - mins[i]);
