@@ -2,6 +2,7 @@
 // apply_async from inside a task). Owned by an app process or by a worker.
 
 import { tickHeartbeat } from '../amqp/client.js';
+import { declareFrame } from './routing.js';
 
 // ref: CEL-PUBLISH-RETRY (default task_publish_retry_policy)
 export const RETRY_POLICY = { maxRetries: 3, intervalStart: 0, intervalStep: 0.2, intervalMax: 1 };
@@ -45,11 +46,12 @@ export class ProducerPool {
     for (const e of this.slots) if (e.conn) tickHeartbeat(this.engine, e.conn, 'client', 0); // ref: A11
   }
 
-  // Publish `message` for `job`. hooks.onReturn(call) / hooks.onFail(call, reason) are optional.
-  send(job, message, hooks = {}) {
+  // Publish `message` for `job` along `route` ({ queue, exchange, routingKey }).
+  // hooks.onReturn(call) / hooks.onFail(call, reason) are optional.
+  send(job, message, route, hooks = {}) {
     job.message = message;
     job.inSender = this.sim.cfg.confirms;
-    const call = { job, message, hooks, retries: 0, state: 'acquiring', start: this.engine.time };
+    const call = { job, message, route, hooks, retries: 0, state: 'acquiring', start: this.engine.time };
     this.acquire(call);
     return call;
   }
@@ -107,17 +109,23 @@ export class ProducerPool {
   publish(entry) {
     const engine = this.engine;
     const call = entry.call;
-    const { job, message } = call;
+    const { job, message, route } = call;
     const persistent = message.properties.delivery_mode === 2;
+    // the target queue is declared once per connection before the first publish to it (ref: A26)
+    entry.conn.declared ??= new Set();
+    if (!entry.conn.declared.has(route.queue)) {
+      entry.conn.declared.add(route.queue);
+      entry.conn.send('client', declareFrame(this.sim.cfg, route.queue));
+    }
     entry.seq++;
     call.state = entry.confirms ? 'awaiting confirm' : 'publishing';
     entry.conn.send('client', {
-      type: 'publish', exchange: '', routingKey: 'tasks', // ref: AMQP-DEFAULT-EXCHANGE, CEL-DEFAULT-ROUTING
-      msg: { id: job.id, job, persistent, headers: message.headers },
+      type: 'publish', exchange: route.exchange, routingKey: route.routingKey, // ref: CEL-DEFAULT-ROUTING, CEL-TASK-ROUTES
+      msg: { id: job.id, job, persistent, headers: message.headers, priority: message.properties.priority },
       // ref: RMQ-PUBLISH-INTERRUPTION
       onDrop: () => engine.lose(job, 'publish was on the wire when the connection died'),
     });
-    engine.jobLog(job, `Published on ${entry.conn.label} (${persistent ? 'persistent' : 'transient'}${entry.confirms ? ', waiting for confirm' : ''})`);
+    engine.jobLog(job, `Published to exchange '${route.exchange}' key '${route.routingKey}' on ${entry.conn.label} (${persistent ? 'persistent' : 'transient'}${entry.confirms ? ', waiting for confirm' : ''})`);
     // Without confirms the publish is a socket write: the call returns and frees the connection.
     if (!entry.confirms) {
       this.finish(call, 'apply_async returned (no confirm requested)');
@@ -126,10 +134,16 @@ export class ProducerPool {
   }
 
   onFrame(conn, f) {
-    if (f.type !== 'confirm') return;
+    if (f.type !== 'confirm' && f.type !== 'nack') return;
     const entry = this.slots.find((e) => e.conn === conn);
     if (!entry?.call || f.seq !== entry.seq) return;
     const call = entry.call;
+    // ref: RMQ-MAXLENGTH, A28 (a nack is raised to the caller, not retried)
+    if (f.type === 'nack') {
+      this.fail(call, 'the queue refused it', 'MessageNacked');
+      this.release(entry);
+      return;
+    }
     this.stats.confirmed++;
     this.finish(call, `Confirmed: apply_async returned after ${(this.engine.time - call.start).toFixed(2)}s`);
     this.release(entry);
@@ -176,16 +190,16 @@ export class ProducerPool {
   }
 
   // ref: CEL-PUBLISH-ERROR
-  fail(call, reason) {
+  fail(call, reason, exc = 'OperationalError') {
     const job = call.job;
     call.state = 'failed';
     job.inSender = false;
     this.stats.errors++;
     this.engine.count('publishFailed');
-    this.engine.jobLog(job, `apply_async raised OperationalError (${reason}) after ${call.retries} retries`);
+    this.engine.jobLog(job, `apply_async raised ${exc} (${reason}) after ${call.retries} retries`);
     if (this.engine.time - this.lastErrorLog > 2) {
       this.lastErrorLog = this.engine.time;
-      this.engine.log('error', `${this.owner.name}: apply_async raised OperationalError (${reason})`);
+      this.engine.log('error', `${this.owner.name}: apply_async raised ${exc} (${reason})`);
     }
     if (call.hooks.onFail) call.hooks.onFail(call, reason);
     else job.fate = 'publish failed';

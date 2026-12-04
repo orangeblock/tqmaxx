@@ -41,9 +41,17 @@ export class UI {
         document.querySelectorAll('[data-speed]').forEach((x) => x.classList.toggle('on', x === b));
       };
     });
-    for (const [btn, cls] of [['#toggle-left', 'no-left'], ['#toggle-right', 'no-right']]) {
-      $(btn).onclick = () => {
-        $(btn).classList.toggle('on', !document.body.classList.toggle(cls));
+    const drawers = [
+      ['#toggle-left', 'no-left', 'scenarios and knobs', '‹', '›'],
+      ['#toggle-right', 'no-right', 'inspector and events', '›', '‹'],
+    ];
+    for (const [id, cls, what, close, open] of drawers) {
+      const btn = $(id);
+      btn.onclick = () => {
+        const shown = !document.body.classList.toggle(cls);
+        btn.textContent = shown ? close : open;
+        btn.title = `${shown ? 'Hide' : 'Show'} ${what}`;
+        btn.setAttribute('aria-expanded', shown);
       };
     }
     document.addEventListener('keydown', (e) => {
@@ -92,8 +100,6 @@ export class UI {
 
   stackLoaded() {
     const st = this.stack;
-    $('#stack-name').textContent = st.name;
-    $('#stack-phase').textContent = st.phase;
     const el = $('#scenarios');
     el.innerHTML = '';
     for (const sc of st.scenarios) {

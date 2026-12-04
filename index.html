@@ -9,7 +9,6 @@
 <body>
   <header>
     <h1>Task Queue City</h1>
-    <div class="stack"><b id="stack-name"></b><span id="stack-phase"></span></div>
     <div class="transport">
       <button id="play">Pause</button>
       <button data-speed="0.5">0.5x</button>
@@ -17,10 +16,6 @@
       <button data-speed="2">2x</button>
       <button data-speed="4">4x</button>
       <button id="reset">Restart scenario</button>
-    </div>
-    <div class="transport">
-      <button id="toggle-left" class="on" title="Show or hide scenarios and knobs">Controls</button>
-      <button id="toggle-right" class="on" title="Show or hide inspector and events">Inspector</button>
     </div>
     <div id="stats"></div>
   </header>
@@ -66,6 +61,9 @@
       <span style="--c:#c084fc">pub/sub message</span>
     </div>
   </main>
+
+  <button id="toggle-left" class="edge-toggle" aria-expanded="true" title="Hide scenarios and knobs">‹</button>
+  <button id="toggle-right" class="edge-toggle" aria-expanded="true" title="Hide inspector and events">›</button>
 
   <aside id="right">
     <section>

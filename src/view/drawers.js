@@ -80,9 +80,10 @@ function worker(v, w, r, sim) {
   v.box(r, dead ? '#2a1416' : C.panel, stroke);
   v.text(w.name, r.x + 10, r.y + 17, C.text, 12, 600);
   v.mono(w.status(), r.x + 70, r.y + 17, statusColor(w), 10);
-  v.mono(`prefetch ${w.prefetchCount || '∞'} = ${sim.cfg.prefetchMultiplier}×${w.concurrency}${w.scheduled.length ? `+${w.scheduled.length}` : ''}`, r.x + r.w - 10, r.y + 17, w.scheduled.length ? MSG.eta : C.muted, 9, 'right');
+  // one consumer per queue, each with the full prefetch (ref: A27)
+  v.mono(`prefetch ${w.prefetchCount || '∞'} = ${sim.cfg.prefetchMultiplier}×${w.concurrency}${w.scheduled.length ? `+${w.scheduled.length}` : ''}${w.queues.length > 1 ? ' per queue' : ''}`, r.x + r.w - 10, r.y + 17, w.scheduled.length ? MSG.eta : C.muted, 9, 'right');
   const s = w.stats;
-  v.mono(`${w.acksLate ? 'late' : 'early'} ack${w.slowFactor > 1 ? ` · slow x${w.slowFactor}` : ''} · ok ${s.succeeded} · fail ${s.failed}${s.retried ? ` · retry ${s.retried}` : ''}${s.revoked ? ` · revoked ${s.revoked}` : ''}${s.workerLost ? ` · lost proc ${s.workerLost}` : ''}${s.resultLost ? ` · state lost ${s.resultLost}` : ''}`, r.x + 10, r.y + 31, C.faint, 9);
+  v.mono(`-Q ${w.queues.join(',')} · ${w.acksLate ? 'late' : 'early'} ack${w.slowFactor > 1 ? ` · slow x${w.slowFactor}` : ''} · ok ${s.succeeded} · fail ${s.failed}${s.retried ? ` · retry ${s.retried}` : ''}${s.revoked ? ` · revoked ${s.revoked}` : ''}${s.workerLost ? ` · lost proc ${s.workerLost}` : ''}${s.resultLost ? ` · state lost ${s.resultLost}` : ''}`, r.x + 10, r.y + 31, C.faint, 9);
 
   // prefork pool: one cell per child process
   const top = r.y + 38;
@@ -149,51 +150,95 @@ function downstream(v, d, r, sim) {
   }
 }
 
+// Short summary of a queue's arguments and the policy that applies to it.
+function queueFlags(b, q) {
+  const pol = b.policy(q);
+  const f = [q.dlq ? 'dead-letter queue' : 'durable'];
+  if (q.args.maxPriority) f.push(`x-max-priority ${q.args.maxPriority}`);
+  if (pol.maxLength) f.push(`max-length ${pol.maxLength} ${pol.overflow}`);
+  if (pol.ttl) f.push(`ttl ${pol.ttl}s`);
+  if (pol.dlx) f.push(`dlx '${pol.dlx}'`);
+  return f.join(' · ');
+}
+
 function rabbitmq(v, b, r, sim) {
-  const q = b.queues.get('tasks');
   v.box(r, C.panel, b.up ? C.line : C.bad, 10);
   v.text(`RabbitMQ  ${b.name}`, r.x + 14, r.y + 24, b.up ? C.text : C.bad, 15, 700);
   v.mono(`4.4 · heartbeat ${sim.cfg.heartbeat || 'off'}${sim.cfg.heartbeat ? 's' : ''}`, r.x + r.w - 14, r.y + 24, C.muted, 10, 'right');
 
-  // default exchange -> binding -> queue
-  const ex = { x: r.x + 14, y: r.y + 50, w: 120, h: 62 };
-  v.box(ex, C.panel2, C.line, 6);
-  v.text('exchange ""', ex.x + 10, ex.y + 22, C.text, 12, 600);
-  v.mono('direct (default)', ex.x + 10, ex.y + 40, C.muted, 10);
-  v.mono('routes by queue name', ex.x + 10, ex.y + 54, C.faint, 9);
-  v.hit(ex, { kind: 'exchange', id: 'exchange:' });
+  // exchanges on the left, queues on the right, a line per binding
+  const queues = [...b.queues.values()].sort((a, c) => a.dlq - c.dlq);
+  const area = { x: r.x + 14, y: r.y + 42, w: r.w - 28, h: 200 };
+  const ew = 104;
+  const qx = area.x + ew + 34;
+  const qw = area.x + area.w - qx;
+  if (!queues.length) v.mono('no queues declared yet', qx, area.y + 20, C.faint, 10);
+  // dead-letter queues get a short row; task queues share the rest
+  const gap = 6;
+  const dlqH = 56;
+  const nDlq = queues.filter((q) => q.dlq).length;
+  const nTask = queues.length - nDlq;
+  const taskH = nTask ? Math.min(area.h, (area.h - gap * (queues.length - 1) - nDlq * dlqH) / nTask) : 0;
+  const rowOf = new Map();
+  let qy = area.y;
+  queues.forEach((q) => {
+    const qb = { x: qx, y: qy, w: qw, h: q.dlq ? dlqH : taskH };
+    qy += qb.h + gap;
+    rowOf.set(q.name, qb);
+    const list = b.up ? q.ready : q.recovered;
+    const full = b.policy(q).maxLength && list.length >= b.policy(q).maxLength;
+    v.box(qb, C.panel2, full ? C.warn : q.dlq && list.length ? C.bad : C.line, 6);
+    v.hit(qb, { kind: 'queue', id: `queue:${q.name}`, name: q.name });
+    v.text(`queue "${q.name}"`, qb.x + 8, qb.y + 15, C.text, 11, 600);
+    v.mono(`ready ${b.up ? list.length : '-'}`, qb.x + qb.w - 8, qb.y + 15, C.muted, 10, 'right');
+    const idle = !q.dlq && !q.consumers.length;
+    v.mono(`${q.consumers.length} consumer${q.consumers.length === 1 ? '' : 's'} · ${queueFlags(b, q)}`, qb.x + 8, qb.y + 28, idle ? C.warn : C.faint, 9);
+    const cols = Math.max(1, Math.floor((qb.w - 16) / 12));
+    const rows = Math.max(0, Math.floor((qb.h - 40) / 12));
+    const visible = Math.min(list.length, cols * rows);
+    for (let k = 0; k < visible; k++) {
+      msgToken(v, qb.x + qb.w - 12 - (k % cols) * 12, qb.y + 41 + Math.floor(k / cols) * 12, 9, list[k], MSG.ready);
+    }
+    if (list.length > visible) v.mono(`+${list.length - visible}`, qb.x + 8, qb.y + qb.h - 6, C.warn, 9);
+  });
 
-  const qb = { x: ex.x + ex.w + 40, y: r.y + 44, w: r.x + r.w - 14 - (ex.x + ex.w + 40), h: 190 };
-  v.curve([ex.x + ex.w, ex.y + ex.h / 2], [qb.x, ex.y + ex.h / 2], C.muted, 1.5);
-  v.mono('key=tasks', ex.x + ex.w + 20, ex.y + ex.h / 2 - 6, C.faint, 9, 'center');
-  v.box(qb, C.panel2, C.line, 6);
-  v.hit(qb, { kind: 'queue', id: `queue:${q.name}`, name: q.name });
-  v.text('queue "tasks"', qb.x + 10, qb.y + 18, C.text, 12, 600);
-  v.mono('durable · classic', qb.x + 104, qb.y + 18, C.muted, 10);
-  v.mono(`ready ${b.up ? q.ready.length : '-'}`, qb.x + qb.w - 10, qb.y + 18, C.muted, 11, 'right');
-  v.mono('tail', qb.x + 10, qb.y + qb.h - 8, C.faint, 9);
-  v.mono('head ->', qb.x + qb.w - 10, qb.y + qb.h - 8, C.faint, 9, 'right');
-  const cols = Math.floor((qb.w - 20) / 13);
-  const rows = Math.floor((qb.h - 46) / 13);
-  const list = b.up ? q.ready : q.recovered;
-  const visible = Math.min(list.length, cols * rows);
-  for (let i = 0; i < visible; i++) {
-    msgToken(v, qb.x + qb.w - 14 - (i % cols) * 13, qb.y + 34 + Math.floor(i / cols) * 13, 10, list[i], MSG.ready);
+  const exchanges = [...b.exchanges.values()];
+  const used = new Set();
+  for (const ex of exchanges) {
+    const targets = ex.bindings.map((bd) => rowOf.get(bd.queue)).filter(Boolean);
+    if (!targets.length) continue;
+    const first = targets[0];
+    let ey = first ? first.y + first.h / 2 - 18 : area.y;
+    while (used.has(Math.round(ey))) ey += 40;
+    used.add(Math.round(ey));
+    const eb = { x: area.x, y: ey, w: ew, h: 36 };
+    v.box(eb, C.panel2, C.line, 6);
+    v.text(`"${ex.name}"`, eb.x + 8, eb.y + 15, C.text, 11, 600);
+    v.mono(ex.type, eb.x + 8, eb.y + 29, C.muted, 9);
+    v.hit(eb, { kind: 'exchange', id: `exchange:${ex.name}`, name: ex.name });
+    ex.bindings.forEach((bd) => {
+      const t = rowOf.get(bd.queue);
+      if (!t) return;
+      v.curve([eb.x + eb.w, eb.y + eb.h / 2], [t.x, t.y + Math.min(t.h / 2, 16)], C.muted, 1.2);
+      // Celery's direct bindings use the queue name as key; only other keys are labelled
+      if (ex.type !== 'fanout' && bd.key !== bd.queue) v.mono(bd.key, eb.x + eb.w + 4, eb.y + eb.h / 2 - 4, C.faint, 8);
+    });
   }
-  if (list.length > visible) v.mono(`+${list.length - visible} more`, qb.x + qb.w / 2, qb.y + qb.h - 8, C.warn, 10, 'center');
 
   // unacked deliveries, grouped by the consuming connection holding them
-  const ua = { x: r.x + 14, y: qb.y + qb.h + 16, w: r.w - 28 };
+  const ua = { x: r.x + 14, y: area.y + area.h + 16, w: r.w - 28 };
   v.text('unacked deliveries', ua.x, ua.y + 4, C.text, 12, 600);
-  v.mono('released by ack, requeued when the connection closes', ua.x + ua.w, ua.y + 4, C.faint, 9, 'right');
+  v.mono('per channel: held / prefetch limit', ua.x + ua.w, ua.y + 4, C.faint, 9, 'right');
   let y = ua.y + 22;
   const conns = [...b.conns].filter((c) => c.client.kind !== 'publisher' && c.client.kind !== 'producer');
   const fit = Math.max(1, Math.floor((r.y + r.h - 120 - y) / 18));
   for (const conn of conns.slice(0, fit)) {
     const n = conn.chan.unacked.size;
-    const prefetch = q.consumers.find((c) => c.conn === conn)?.prefetch;
+    // the channel's limit is the sum over its consumers, one per queue (ref: A27)
+    const mine = queues.flatMap((q) => q.consumers.filter((c) => c.conn === conn));
+    const limit = mine.length ? (mine.some((c) => !c.prefetch) ? '∞' : mine.reduce((a, c) => a + c.prefetch, 0)) : '-';
     v.mono(`${conn.client.name}`, ua.x, y + 4, C.muted, 10);
-    v.mono(`${n}/${prefetch === undefined ? '-' : prefetch || '∞'}`, ua.x + 96, y + 4, C.faint, 9);
+    v.mono(`${n}/${limit}`, ua.x + 96, y + 4, C.faint, 9);
     const per = Math.floor((ua.w - 140) / 11);
     let i = 0;
     for (const { msg } of conn.chan.unacked.values()) {
@@ -233,7 +278,7 @@ function rabbitmq(v, b, r, sim) {
     g.fillStyle = 'rgba(40,10,10,0.6)';
     g.fillRect(r.x + 1, r.y + 34, r.w - 2, r.h - 35);
     v.text('NODE DOWN', r.x + r.w / 2, r.y + r.h / 2 - 10, C.bad, 28, 800, 'center');
-    v.mono(`on disk: ${q.recovered.length} persistent message(s) will be recovered`, r.x + r.w / 2, r.y + r.h / 2 + 16, C.text, 11, 'center');
+    v.mono(`on disk: ${queues.reduce((a, q) => a + q.recovered.length, 0)} persistent message(s) will be recovered`, r.x + r.w / 2, r.y + r.h / 2 + 16, C.text, 11, 'center');
   }
 }
 

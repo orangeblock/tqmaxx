@@ -5,18 +5,20 @@
 import { AmqpClient } from '../amqp/client.js';
 import { ProducerPool, uuid } from './pool.js';
 import { ResultConsumer } from './backend.js';
+import { PROCESS, REPORT, routeFor, priorityFor } from './routing.js';
 
 export { RETRY_POLICY } from './pool.js';
 
-const TASK_NAME = 'app.tasks.process';
-
-// ref: CEL-PROTOCOL-V2, CEL-SERIALIZER, CEL-DELIVERY-MODE, RMQ-DELIVERY-MODE
+// ref: CEL-PROTOCOL-V2, CEL-SERIALIZER, CEL-DELIVERY-MODE, RMQ-DELIVERY-MODE, CEL-PRIORITY
 // eta and expires are absolute sim times here (ISO 8601 UTC on the wire).
-export function taskMessage(job, { id, origin, persistent, retries = 0, eta = null, expires = null }) {
+export function taskMessage(job, { id, origin, persistent, retries = 0, eta = null, expires = null, priority = null }) {
   return {
-    properties: { correlation_id: id, content_type: 'application/json', content_encoding: 'utf-8', delivery_mode: persistent ? 2 : 1 },
+    properties: {
+      correlation_id: id, content_type: 'application/json', content_encoding: 'utf-8', delivery_mode: persistent ? 2 : 1,
+      ...(priority != null ? { priority } : {}),
+    },
     headers: {
-      lang: 'py', task: TASK_NAME, id, root_id: null, parent_id: null, group: null,
+      lang: 'py', task: job.task ?? PROCESS, id, root_id: null, parent_id: null, group: null,
       eta, expires, retries, timelimit: [null, null],
       argsrepr: `(${job.id},)`, kwargsrepr: '{}', origin,
     },
@@ -75,6 +77,8 @@ export class CeleryProducer extends AmqpClient {
     const engine = this.engine;
     const c = this.sim.cfg;
     const job = engine.newJob(this.name);
+    job.task = c.reportShare > 0 && engine.chance(c.reportShare) ? REPORT : PROCESS;
+    if (job.task === REPORT) job.shape = 'round';
     engine.count('produced');
     this.stats.calls++;
     job.poison = engine.chance(c.poisonRate) ? c.poisonKind : null;
@@ -84,9 +88,11 @@ export class CeleryProducer extends AmqpClient {
       id, origin: this.name, persistent: c.persistent,
       eta: c.countdown > 0 ? now + c.countdown : null,
       expires: c.expires > 0 ? now + c.expires : null,
+      priority: priorityFor(c, job.task),
     });
-    engine.jobLog(job, `apply_async('${TASK_NAME}') id ${id.slice(0, 8)}…${c.countdown > 0 ? ` countdown=${c.countdown}` : ''}${c.expires > 0 ? ` expires=${c.expires}` : ''}`);
-    this.publisher.send(job, message, { onReturn: () => this.afterReturn(job) });
+    const route = routeFor(c, job.task);
+    engine.jobLog(job, `apply_async('${job.task}') id ${id.slice(0, 8)}… → queue '${route.queue}'${c.countdown > 0 ? ` countdown=${c.countdown}` : ''}${c.expires > 0 ? ` expires=${c.expires}` : ''}${message.properties.priority != null ? ` priority=${message.properties.priority}` : ''}`);
+    this.publisher.send(job, message, route, { onReturn: () => this.afterReturn(job) });
     return job;
   }
 

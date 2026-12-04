@@ -5,12 +5,14 @@ import { AmqpClient } from '../amqp/client.js';
 import { ProducerPool, uuid } from './pool.js';
 import { taskMessage } from './producer.js';
 import { ResultBackend, records, BACKEND_RETRY } from './backend.js';
+import { REPORT, declareFrame, workerQueues } from './routing.js';
 
 const SPAWN_TIME = 0.5; // ref: A8
 
 export class CeleryWorker extends AmqpClient {
-  constructor(sim, name) {
+  constructor(sim, name, index = 1) {
     super(sim, 'worker', name);
+    this.index = index;
     this.reserved = [];
     this.scheduled = []; // ETA tasks held in memory: { tag, msg, conn, eta, timer }
     this.children = [];
@@ -30,6 +32,7 @@ export class CeleryWorker extends AmqpClient {
   // ref: CEL-CONCURRENCY (the concurrency in effect when the process started)
   startPool() {
     this.concurrency = this.sim.cfg.concurrency;
+    this.queues = workerQueues(this.sim.cfg, this.index); // ref: CEL-WORKER-QUEUES (-Q is read at start)
     this.children = [];
     for (let i = 0; i < this.concurrency; i++) this.children.push(this.newChild(0));
   }
@@ -63,7 +66,42 @@ export class CeleryWorker extends AmqpClient {
     this.retries = 0;
     this.acksLate = this.sim.cfg.acksLate;
     this.sentPrefetch = this.prefetchCount;
-    conn.send('client', { type: 'consume', queue: 'tasks', prefetch: this.sentPrefetch, autoAck: false });
+    // the worker declares the queues it consumes (ref: CEL-DECLARE, A26), one consumer each (ref: A27)
+    for (const q of this.queues) conn.send('client', declareFrame(this.sim.cfg, q));
+    conn.send('client', { type: 'consume', queues: this.queues, prefetch: this.sentPrefetch, autoAck: false });
+  }
+
+  // celery control add_consumer / cancel_consumer: change the consumed queues at runtime.
+  // The command arrives only while the worker is connected; a restarted worker goes back to its -Q.
+  // ref: CEL-CONTROL-CONSUMER, A30
+  addConsumer(queue) {
+    if (!this.controllable(`add_consumer ${queue}`)) return;
+    if (this.queues.includes(queue)) {
+      this.engine.log('info', `${this.name}: already consuming from '${queue}'`);
+      return;
+    }
+    this.queues = [...this.queues, queue];
+    this.conn.send('client', declareFrame(this.sim.cfg, queue));
+    this.conn.send('client', { type: 'consume', queues: [queue], prefetch: this.sentPrefetch, autoAck: false });
+    this.engine.log('info', `${this.name}: started consuming from '${queue}' (add_consumer)`);
+  }
+
+  cancelConsumer(queue) {
+    if (!this.controllable(`cancel_consumer ${queue}`)) return;
+    if (!this.queues.includes(queue)) {
+      this.engine.log('info', `${this.name}: not consuming from '${queue}'`);
+      return;
+    }
+    this.queues = this.queues.filter((q) => q !== queue);
+    // tasks already reserved from this queue still run (ref: RMQ-CANCEL)
+    this.conn.send('client', { type: 'cancel', queue });
+    this.engine.log('info', `${this.name}: no longer consuming from '${queue}' (cancel_consumer)`);
+  }
+
+  controllable(cmd) {
+    if (this.process === 'running' && this.connected && !this.shutdown) return true;
+    this.engine.log('warn', `${cmd}: no reply from ${this.name} (not connected to the broker)`);
+    return false;
   }
 
   // ref: CEL-RECONNECT, A10 (growing wait, give up after broker_connection_max_retries)
@@ -85,7 +123,7 @@ export class CeleryWorker extends AmqpClient {
 
   onFrame(conn, f) {
     if (f.type !== 'deliver') return;
-    const req = { tag: f.tag, msg: f.msg, conn };
+    const req = { tag: f.tag, msg: f.msg, conn, queue: f.queue };
     const h = f.msg.headers || {};
     if (this.expired(req)) return this.revoke(req, 'expired on receipt');
     if (h.eta != null && h.eta > this.engine.time) return this.hold(req, h.eta);
@@ -153,7 +191,7 @@ export class CeleryWorker extends AmqpClient {
     if (!this.acksLate) this.settle(req, 'ack');
 
     const ds = this.sim.downstream.cfg();
-    let dur = engine.exp(c.taskTime) * this.slowFactor + ds.latency;
+    let dur = engine.exp(job.task === REPORT ? c.reportTime : c.taskTime) * this.slowFactor + ds.latency;
     let outcome = 'success';
     if (job.poison === 'oom') {
       outcome = 'killed';
@@ -245,6 +283,7 @@ export class CeleryWorker extends AmqpClient {
       return;
     }
     let state, detail, retried;
+    let settleHow = 'ack';
     if (outcome === 'success') {
       state = 'SUCCESS';
       this.stats.succeeded++;
@@ -252,6 +291,7 @@ export class CeleryWorker extends AmqpClient {
       job.fate = 'SUCCESS';
       engine.count('completed');
       this.sim.latencies.push(engine.time - job.createdAt);
+      this.sim.latencyByTask?.[job.task]?.push(engine.time - job.createdAt);
       if (job.completions > 1) {
         engine.count('duplicates');
         engine.jobLog(job, `DUPLICATE: succeeded ${job.completions} times`);
@@ -261,6 +301,16 @@ export class CeleryWorker extends AmqpClient {
     } else if (outcome === 'raise' && (retried = this.retryOnError(req))) {
       state = 'RETRY';
       detail = retried;
+    } else if (outcome === 'raise' && this.sim.cfg.onTaskError === 'reject') {
+      // raise Reject(exc, requeue=False): with late ack the message is rejected, so a DLX gets it
+      // ref: CEL-REJECT, RMQ-DLX
+      state = 'FAILURE';
+      detail = { exc: 'Reject' };
+      settleHow = 'discard';
+      this.stats.failed++;
+      engine.count('failed');
+      if (job.fate !== 'SUCCESS') job.fate = 'FAILURE';
+      engine.jobLog(job, `FAILURE: task raised Reject(requeue=False)${this.acksLate ? '' : ' (message was already acked: early ack)'}`);
     } else {
       // ref: CEL-ACK-ON-FAILURE
       state = 'FAILURE';
@@ -273,7 +323,7 @@ export class CeleryWorker extends AmqpClient {
     // The state is written before the late ack (the worker acks once the process reports back).
     const finish = () => {
       child.task = null;
-      if (this.acksLate && state !== 'RETRY') this.settle(req, 'ack');
+      if (this.acksLate && state !== 'RETRY') this.settle(req, settleHow);
       this.afterTask(child);
     };
     if (records(this.sim.cfg, state)) this.write(child, state, detail, finish);
@@ -317,7 +367,7 @@ export class CeleryWorker extends AmqpClient {
   // ref: CEL-RETRY, CEL-AUTORETRY, CEL-RETRY-BACKOFF, A17
   retryOnError(req) {
     const c = this.sim.cfg;
-    if (c.onTaskError === 'fail') return false;
+    if (c.onTaskError !== 'retry' && c.onTaskError !== 'autoretry') return false;
     let delay = c.defaultRetryDelay;
     if (c.onTaskError === 'autoretry' && c.retryBackoff > 0) {
       const n = req.msg.headers?.retries ?? 0;
@@ -342,13 +392,15 @@ export class CeleryWorker extends AmqpClient {
     const message = taskMessage(job, {
       id: h.id ?? job.message?.headers.id ?? uuid(this.engine),
       origin: this.name, persistent: req.msg.persistent,
-      retries: retries + 1, eta: this.engine.time + delay, expires: h.expires ?? null,
+      retries: retries + 1, eta: this.engine.time + delay, expires: h.expires ?? null, priority: req.msg.priority ?? null,
     });
+    // ref: CEL-RETRY (sent to the same queue)
+    const queue = req.queue ?? 'celery';
     this.stats.retried++;
     this.engine.count('retried');
     job.fate = 'RETRY';
     this.engine.jobLog(job, `${why}: retry ${retries + 1}/${c.maxRetries < 0 ? '∞' : c.maxRetries} in ${delay.toFixed(1)}s (state RETRY)`);
-    this.publisher.send(job, message, {
+    this.publisher.send(job, message, { queue, exchange: queue, routingKey: queue }, {
       onFail: () => {
         job.fate = 'FAILURE';
         this.engine.count('failed');

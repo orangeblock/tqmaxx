@@ -53,4 +53,4 @@ export function publish(sim, n) {
   return jobs;
 }
 
-export const queue = (sim) => sim.broker.queues.get('tasks');
+export const queue = (sim) => sim.broker.queues.get('celery');

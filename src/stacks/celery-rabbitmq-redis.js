@@ -10,6 +10,7 @@ import { rate } from '../core/sim.js';
 import { heartbeatOf } from '../amqp/client.js';
 import { RedisServer } from '../redis/server.js';
 import { metaKey, taskId } from '../celery/backend.js';
+import { PROCESS, REPORT, DEFAULT_QUEUE, REPORTS_QUEUE } from '../celery/routing.js';
 
 const defaults = {
   producerCount: 2,
@@ -51,6 +52,17 @@ const defaults = {
   resultGet: 'off', // app behaviour: 'off' (fire and forget) | 'get' (AsyncResult.get() after apply_async)
   getTimeout: 0, // ref: CEL-GET (0 = None, wait forever)
   getDelay: 0, // app behaviour: seconds between apply_async returning and get()
+  reportShare: 0, // app behaviour: share of apply_async calls that send app.tasks.report
+  reportTime: 8, // app behaviour: mean duration of a report task
+  reportRoute: 'off', // ref: CEL-TASK-ROUTES ('off' | 'reports': task_routes sends reports to queue 'reports')
+  workerQueues: 'default', // ref: CEL-WORKER-QUEUES ('default' | 'both' | 'dedicated': worker slot 1 runs -Q reports)
+  maxPriority: 0, // ref: CEL-PRIORITY (task_queue_max_priority; 0 = no priority queues)
+  processPriority: -1, // ref: CEL-PRIORITY (-1 = not set)
+  reportPriority: -1,
+  queueMaxLength: 0, // ref: RMQ-MAXLENGTH, RMQ-POLICY (0 = unlimited)
+  queueOverflow: 'drop-head', // ref: RMQ-MAXLENGTH
+  queueMessageTtl: 0, // ref: RMQ-TTL (seconds; 0 = none)
+  deadLetter: false, // ref: RMQ-DLX, A29
   taskTime: 0.8,
   taskErrorRate: 0.02,
   restartDelay: 10,
@@ -63,10 +75,12 @@ const defaults = {
 function build(sim) {
   const c = sim.cfg;
   sim.broker = new RabbitNode(sim);
+  sim.broker.declareDeadLettering();
   sim.redis = new RedisServer(sim);
   sim.downstream = new Downstream(sim);
   sim.producers = [];
   sim.workers = [];
+  sim.latencyByTask = { [PROCESS]: [], [REPORT]: [] };
   let pN = 0, wN = 0;
 
   sim.find = (id) => [sim.broker, sim.redis, sim.downstream, ...sim.producers, ...sim.workers].find((x) => x.id === id);
@@ -76,7 +90,9 @@ function build(sim) {
     return p;
   };
   sim.addWorker = () => {
-    const w = new CeleryWorker(sim, `worker-${++wN}`);
+    // the slot is the worker's place among running workers; 'dedicated' -Q gives slot 1 the reports queue
+    const slot = sim.workers.filter((x) => !x.shutdown).length + 1;
+    const w = new CeleryWorker(sim, `worker-${++wN}`, slot);
     sim.workers.push(w);
     w.connect();
   };
@@ -353,6 +369,65 @@ const scenarios = [
     refs: ['CEL-IGNORE-RESULT', 'CEL-GET'],
   },
   {
+    id: 'shared-queue',
+    name: 'Slow reports starve quick tasks (one queue)',
+    watch: 'Every call is either a quick task (squares, ~1s) or a slow report (circles, ~8s, 15% of calls). Both go to the default queue "celery", so all workers take both. Whenever all four pool processes run reports, quick tasks wait, and each worker also prefetches 4 x 2 messages that sit behind its reports. Compare the latency of the two task types in the header. The next scenario routes reports to their own queue.',
+    cfg: { reportShare: 0.15, publishRate: 1.5 },
+    refs: ['CEL-DEFAULT-ROUTING', 'CEL-WORKER-QUEUES', 'CEL-PREFETCH', 'CEL-RESERVED'],
+  },
+  {
+    id: 'split-queues',
+    name: 'Reports routed to their own queue',
+    watch: 'Same traffic. task_routes sends app.tasks.report to queue "reports" (created on first use with a direct exchange of the same name), worker-1 runs with -Q reports and worker-2 with the default queue. Quick tasks no longer wait behind reports; reports queue up only behind each other. If worker-1 dies, nobody consumes "reports" until it is back.',
+    cfg: { reportShare: 0.15, publishRate: 1.5, reportRoute: 'reports', workerQueues: 'dedicated' },
+    refs: ['CEL-TASK-ROUTES', 'CEL-AUTO-QUEUE', 'CEL-WORKER-QUEUES', 'CEL-DECLARE', 'A26'],
+  },
+  {
+    id: 'unconsumed-queue',
+    name: 'Routed to a queue no worker consumes',
+    watch: 'task_routes sends reports to queue "reports", but the workers were started without -Q, so they consume only "celery". Reports pile up in "reports" with no consumer, and nothing errors: apply_async succeeded. Set "Workers consume" to both queues and press "Restart workers".',
+    cfg: { reportShare: 0.15, publishRate: 1.5, reportRoute: 'reports' },
+    refs: ['CEL-TASK-ROUTES', 'CEL-WORKER-QUEUES', 'CEL-AUTO-QUEUE'],
+  },
+  {
+    id: 'two-queues-prefetch',
+    name: 'One worker on two queues: double prefetch',
+    watch: 'Both workers run with -Q celery,reports, so each has one consumer per queue on its channel. On RabbitMQ 4.x the prefetch limit applies to each consumer, so each worker can hold 2 x 8 unacked messages (see "unacked deliveries"). A worker with two queues reserves twice what worker_prefetch_multiplier suggests.',
+    cfg: { reportShare: 0.3, publishRate: 1.5, reportRoute: 'reports', workerQueues: 'both' },
+    refs: ['A27', 'RMQ-PREFETCH', 'CEL-PREFETCH', 'CEL-WORKER-QUEUES'],
+  },
+  {
+    id: 'priority',
+    name: 'Priorities and prefetch',
+    watch: 'The queue is declared with x-max-priority 10 (task_queue_max_priority) and quick tasks are sent with priority 9, reports with 0. At t=5s traffic doubles and a backlog forms; quick tasks jump ahead of reports in the queue. But each worker has already prefetched 8 messages in arrival order, so a new urgent task still waits behind them. Set worker_prefetch_multiplier to 1, turn on task_acks_late and restart workers, as the docs advise.',
+    cfg: { reportShare: 0.15, publishRate: 1.8, maxPriority: 10, processPriority: 9, reportPriority: 0 },
+    refs: ['CEL-PRIORITY', 'RMQ-PRIORITY', 'CEL-PREFETCH'],
+    setup: (sim) => at(sim, 5, () => sim.spike(2, 30)),
+  },
+  {
+    id: 'max-length',
+    name: 'Queue length limit (drop-head)',
+    watch: 'A policy caps task queues at 30 ready messages and points them at a dead-letter exchange. At t=5s traffic triples. Once the queue is full, each new message pushes the oldest one out, into "dead-letters" (x-death reason maxlen). apply_async never notices. Switch overflow to reject-publish to refuse new messages instead; with confirm_publish on (it applies to new connections), apply_async then raises.',
+    cfg: { queueMaxLength: 30, deadLetter: true },
+    refs: ['RMQ-MAXLENGTH', 'RMQ-POLICY', 'RMQ-DLX', 'A28', 'A29'],
+    setup: (sim) => at(sim, 5, () => sim.spike(3, 40)),
+  },
+  {
+    id: 'ttl',
+    name: 'Message TTL and a dead-letter queue',
+    watch: 'A policy gives task queues a 15s message TTL and a dead-letter exchange. At t=5s traffic triples; messages that wait longer than 15s at the head of the queue expire into "dead-letters" (x-death reason expired) and never run. Turn off dead lettering to see them dropped silently instead.',
+    cfg: { queueMessageTtl: 15, deadLetter: true },
+    refs: ['RMQ-TTL', 'RMQ-DLX', 'RMQ-POLICY', 'A29'],
+    setup: (sim) => at(sim, 5, () => sim.spike(3, 40)),
+  },
+  {
+    id: 'reject',
+    name: 'Reject(requeue=False) into a dead-letter queue',
+    watch: '10% of tasks fail, and the task code raises Reject(exc, requeue=False). With task_acks_late the worker rejects the message instead of acking it, so RabbitMQ dead-letters it into "dead-letters" (x-death reason rejected), where someone can inspect or replay it. The result is still stored as FAILURE. Turn off acks_late and restart workers: the message was acked before the task ran, so nothing reaches the dead-letter queue.',
+    cfg: { acksLate: true, onTaskError: 'reject', taskErrorRate: 0.1, deadLetter: true },
+    refs: ['CEL-REJECT', 'RMQ-DLX', 'RMQ-NACK', 'CEL-ACK-LATE'],
+  },
+  {
     id: 'spike',
     name: 'Traffic spike',
     watch: 'At t=5s traffic jumps x3 for 25s, beyond the capacity of 4 pool processes. The backlog grows in the queue and drains afterwards. Try adding workers during the spike.',
@@ -374,10 +449,20 @@ const knobs = [
   { key: 'resultGet', label: 'Then wait for the result', options: [['off', 'no (fire and forget)'], ['get', 'AsyncResult.get()']] },
   { key: 'getDelay', label: 'call get() after (s)', min: 0, max: 120, step: 1 },
   { key: 'getTimeout', label: 'get(timeout) (s, 0 = None)', min: 0, max: 120, step: 1, ref: 'CEL-GET' },
+  { key: 'reportShare', label: 'Share of calls that send a report (circles)', min: 0, max: 1, step: 0.05, pct: true },
+  { key: 'processPriority', label: 'priority= on quick tasks (-1 = unset)', min: -1, max: 10, step: 1, ref: 'CEL-PRIORITY' },
+  { key: 'reportPriority', label: 'priority= on reports (-1 = unset)', min: -1, max: 10, step: 1, ref: 'CEL-PRIORITY' },
   { key: 'poisonRate', label: 'Poison task rate', min: 0, max: 0.5, step: 0.01, pct: true },
   { key: 'poisonKind', label: 'Poison task', options: [['raise', 'raises an exception'], ['oom', 'gets OOM-killed']] },
+  { group: 'Routing' },
+  { key: 'reportRoute', label: 'task_routes for app.tasks.report', options: [['off', 'none (default queue)'], ['reports', "{'queue': 'reports'}"]], ref: 'CEL-TASK-ROUTES' },
+  { key: 'workerQueues', label: 'Workers consume (-Q, on restart)', options: [['default', 'no -Q (celery)'], ['both', '-Q celery,reports'], ['dedicated', 'worker 1: reports, others: celery']], ref: 'CEL-WORKER-QUEUES' },
   { group: 'RabbitMQ' },
   { key: 'heartbeat', label: 'Heartbeat timeout (s, 0 = off)', min: 0, max: 120, step: 1, ref: 'RMQ-HEARTBEAT' },
+  { key: 'queueMaxLength', label: 'Policy: max-length (0 = none)', min: 0, max: 200, step: 5, ref: 'RMQ-MAXLENGTH' },
+  { key: 'queueOverflow', label: 'Policy: overflow', options: [['drop-head', 'drop-head (default)'], ['reject-publish', 'reject-publish'], ['reject-publish-dlx', 'reject-publish-dlx']], ref: 'RMQ-MAXLENGTH' },
+  { key: 'queueMessageTtl', label: 'Policy: message-ttl (s, 0 = none)', min: 0, max: 120, step: 1, ref: 'RMQ-TTL' },
+  { key: 'deadLetter', label: "Policy: dead-letter-exchange 'dlx'", bool: true, ref: 'RMQ-DLX' },
   { group: 'Celery workers' },
   { label: 'Workers', min: 0, max: 8, step: 1, get: (s) => s.workers.filter((x) => !x.shutdown).length, set: (s, v) => s.setWorkerCount(v) },
   { key: 'concurrency', label: 'concurrency (on restart)', min: 1, max: 8, step: 1, ref: 'CEL-CONCURRENCY' },
@@ -398,7 +483,7 @@ const knobs = [
   { key: 'redisSocketTimeout', label: 'redis_socket_timeout (s)', min: 1, max: 120, step: 1, ref: 'CEL-REDIS-TIMEOUTS' },
   { key: 'redisPersistence', label: 'Redis persistence', options: [['rdb', 'RDB snapshots (default)'], ['aof', 'AOF, fsync every second'], ['none', 'none']], ref: 'REDIS-RDB' },
   { group: 'Task code: on exception' },
-  { key: 'onTaskError', label: 'When the task raises', options: [['fail', 'let it fail'], ['retry', 'self.retry(exc=exc)'], ['autoretry', 'autoretry_for=(Exception,)']], ref: 'CEL-RETRY' },
+  { key: 'onTaskError', label: 'When the task raises', options: [['fail', 'let it fail'], ['retry', 'self.retry(exc=exc)'], ['autoretry', 'autoretry_for=(Exception,)'], ['reject', 'raise Reject(exc, requeue=False)']], ref: 'CEL-RETRY' },
   { key: 'maxRetries', label: 'max_retries (-1 = None, forever)', min: -1, max: 10, step: 1, ref: 'CEL-MAX-RETRIES' },
   { key: 'defaultRetryDelay', label: 'default_retry_delay (s)', min: 0, max: 180, step: 1, ref: 'CEL-RETRY' },
   { key: 'retryBackoff', label: 'retry_backoff (0 = off; autoretry only)', min: 0, max: 10, step: 1, ref: 'CEL-RETRY-BACKOFF' },
@@ -406,6 +491,7 @@ const knobs = [
   { key: 'retryJitter', label: 'retry_jitter', bool: true, ref: 'CEL-RETRY-BACKOFF' },
   { group: 'Work' },
   { key: 'taskTime', label: 'Mean task work time (s)', min: 0.1, max: 10, step: 0.1 },
+  { key: 'reportTime', label: 'Mean report work time (s)', min: 0.5, max: 30, step: 0.5 },
   { key: 'taskErrorRate', label: 'Task error rate', min: 0, max: 1, step: 0.01, pct: true },
   { key: 'restartDelay', label: 'Supervisor restart delay (s, 0 = never)', min: 0, max: 60, step: 1 },
   { group: 'Environment' },
@@ -416,23 +502,29 @@ const knobs = [
 ];
 
 const toggle = (on, a, b) => (on ? a : b);
+const mean = (xs) => {
+  const last = xs.slice(-30);
+  return last.length ? last.reduce((a, b) => a + b, 0) / last.length : 0;
+};
 const connById = (sim, id) => sim.network.connections.find((c) => c.id === id);
 
 // Inspectors receive (sim, ref) and resolve what they show, so sub-parts work the same way.
 const inspect = {
   rabbitmq: (sim) => {
     const b = sim.broker;
-    const q = b.queues.get('tasks');
+    const qs = [...b.queues.values()];
     return {
       title: `RabbitMQ ${b.name}`,
-      explain: 'The broker node. Click the exchange, the queue or a connection row inside it for details.',
-      refs: ['RMQ-DURABILITY', 'RMQ-NODE-CRASH-CLOSES', 'RMQ-CONFIRM-WHEN', 'RMQ-CONSUMER-TIMEOUT', 'A4'],
+      explain: 'The broker node. Click an exchange, a queue or a connection row inside it for details. Queues and exchanges are declared by Celery on first use; the dead-letter exchange "dlx" and queue "dead-letters" were set up by an operator.',
+      refs: ['RMQ-DURABILITY', 'RMQ-NODE-CRASH-CLOSES', 'RMQ-CONFIRM-WHEN', 'RMQ-CONSUMER-TIMEOUT', 'RMQ-POLICY', 'A4', 'A29'],
       rows: [
         ['Status', b.up ? 'running' : '<b class="bad">DOWN</b>'],
         ['Version', '4.4 (modelled)'],
-        ['Queues', 1],
-        ['Ready', b.up ? q.ready.length : `${q.recovered.length} on disk`],
+        ['Exchanges', [...b.exchanges.values()].map((e) => `"${e.name}" (${e.type})`).join(', ') || 'only the default ""'],
+        ['Queues', qs.map((q) => `"${q.name}" ${b.up ? q.ready.length : q.recovered.length}`).join(', ')],
         ['Unacked', b.totalUnacked],
+        ['Policy on task queues', [sim.cfg.queueMaxLength ? `max-length ${sim.cfg.queueMaxLength} (${sim.cfg.queueOverflow})` : null, sim.cfg.queueMessageTtl ? `message-ttl ${sim.cfg.queueMessageTtl}s` : null, sim.cfg.deadLetter ? "dead-letter-exchange 'dlx'" : null].filter(Boolean).join(', ') || 'none'],
+        ['Dead-lettered / expired / dropped (max length) / nacked', `${b.stats.deadLettered} / ${b.stats.expired} / ${b.stats.dropped} / ${b.stats.nacked}`],
         ['Connections', b.conns.size],
         ['Awaiting disk flush', b.pendingFlush.length],
       ],
@@ -462,29 +554,50 @@ const inspect = {
       actions: [['Crash', () => r.crash()], ['Start', () => r.start()], [toggle(r.partitioned, 'Heal partition', 'Partition'), () => r.setPartitioned(!r.partitioned)]],
     };
   },
-  exchange: (sim) => ({
-    title: 'Default exchange ""',
-    explain: 'A direct exchange with an empty name, pre-declared by the broker. Every queue is bound to it with its own name as the routing key, so publishing with routing key "tasks" lands in queue "tasks". Unroutable messages are dropped unless published as mandatory. Phase 6 adds Celery\'s own "celery" exchange and routing.',
-    refs: ['AMQP-DEFAULT-EXCHANGE', 'AMQP-UNROUTABLE'],
-    rows: [['Type', 'direct'], ['Bindings', 'tasks → queue "tasks"'], ['Published', sim.broker.stats.published], ['Unroutable', sim.broker.stats.unroutable]],
-  }),
+  exchange: (sim, ref) => {
+    const ex = sim.broker.exchanges.get(ref.name);
+    if (!ex) return null;
+    const how = {
+      direct: 'A direct exchange delivers a message to the queues bound with exactly its routing key. Celery creates one per queue, named after it, with the queue name as the key.',
+      fanout: 'A fanout exchange copies every message to all bound queues and ignores the routing key.',
+      topic: 'A topic exchange matches dot-separated routing keys against binding patterns: * is one word, # is zero or more.',
+    }[ex.type];
+    return {
+      title: `Exchange "${ex.name}"`,
+      explain: `${how} A message that matches no binding is dropped (published without mandatory).`,
+      refs: ['RMQ-EXCHANGE-TYPES', 'RMQ-TOPIC', 'CEL-AUTO-QUEUE', 'AMQP-UNROUTABLE', 'RMQ-DLX', 'A29'],
+      rows: [
+        ['Type', ex.type],
+        ['Bindings', ex.bindings.map((bd) => `${ex.type === 'fanout' ? '' : `${bd.key} `}→ queue "${bd.queue}"`).join('<br>') || 'none'],
+        ['Unroutable (all exchanges)', sim.broker.stats.unroutable],
+      ],
+    };
+  },
   queue: (sim, ref) => {
     const b = sim.broker;
     const q = b.queues.get(ref.name);
+    if (!q) return null;
     const msgs = b.up ? q.ready : q.recovered;
+    const pol = b.policy(q);
+    const deaths = (reason) => msgs.filter((m) => m.headers?.['x-death']?.[0]?.reason === reason).length;
     return {
       title: `Queue "${q.name}"`,
-      explain: 'A durable classic queue (FIFO). Messages wait here as "ready" until the broker delivers them to a consumer with free prefetch capacity. Requeued messages go back to their original position. Persistent messages survive a node restart; transient ones do not.',
-      refs: ['RMQ-FIFO', 'RMQ-DURABILITY', 'RMQ-NO-TRANSIENT-QUEUES', 'RMQ-REQUEUE-POSITION', 'RMQ-ROUND-ROBIN', 'RMQ-CONSUMER-TIMEOUT'],
+      explain: q.dlq
+        ? 'The dead-letter queue. Messages arrive here republished by the dead-letter exchange, with an x-death header naming the queue they came from and why: rejected (requeue=false), expired (TTL) or maxlen (length limit). Nothing consumes it; an operator inspects or replays them.'
+        : `A durable classic queue. Messages wait as "ready" until the broker delivers them to a consumer with free prefetch capacity${q.args.maxPriority ? ', highest priority first (already-delivered messages are not reordered)' : ', in order'}. Requeued messages go back to their original position.${pol.maxLength ? ' A max-length policy limits ready messages.' : ''}${pol.ttl ? ' A message TTL policy expires messages, but only once they reach the head.' : ''}`,
+      refs: ['RMQ-FIFO', 'RMQ-DURABILITY', 'RMQ-REQUEUE-POSITION', 'RMQ-ROUND-ROBIN', 'RMQ-QUEUE-EQUIVALENCE', 'RMQ-PRIORITY', 'CEL-PRIORITY', 'RMQ-MAXLENGTH', 'RMQ-TTL', 'RMQ-DLX', 'RMQ-POLICY', 'A29'],
       rows: [
-        ['Type', 'classic · durable'],
+        ['Type', `classic · durable${q.dlq ? ' · dead-letter queue' : ''}`],
+        ['Arguments', q.args.maxPriority ? `x-max-priority ${q.args.maxPriority}` : 'none'],
+        ['Policy', q.dlq ? 'none' : [pol.maxLength ? `max-length ${pol.maxLength} (${pol.overflow})` : null, pol.ttl ? `message-ttl ${pol.ttl}s` : null, pol.dlx ? `dead-letter-exchange '${pol.dlx}'` : null].filter(Boolean).join(', ') || 'none'],
         ['Ready', msgs.length],
         ['Persistent / transient', `${msgs.filter((m) => m.persistent).length} / ${msgs.filter((m) => !m.persistent).length}`],
+        ...(q.args.maxPriority ? [['By priority', [...new Set(msgs.map((m) => b.priority(q, m)))].sort((x, y) => y - x).map((p) => `${p}: ${msgs.filter((m) => b.priority(q, m) === p).length}`).join(' · ') || '-']] : []),
+        ...(q.dlq ? [['By x-death reason', `rejected ${deaths('rejected')} · expired ${deaths('expired')} · maxlen ${deaths('maxlen')}`]] : []),
         ['Redelivered (ready)', msgs.filter((m) => m.redelivered).length],
-        ['Unacked', b.totalUnacked],
-        ['Consumers', q.consumers.map((c) => `${c.client.name} (prefetch ${c.prefetch || '∞'})`).join('<br>') || 'none'],
-        ['Delivered / acked', `${b.stats.delivered} / ${b.stats.acked}`],
-        ['Requeued / discarded', `${b.stats.requeued} / ${b.stats.discarded}`],
+        ['Consumers', q.consumers.map((c) => `${c.client.name} (prefetch ${c.prefetch || '∞'}, ${c.unacked} unacked)`).join('<br>') || 'none'],
+        ['Delivered / acked (all queues)', `${b.stats.delivered} / ${b.stats.acked}`],
+        ['Requeued / discarded without a DLX (all queues)', `${b.stats.requeued} / ${b.stats.discarded}`],
       ],
       jobs: msgs.slice(0, 20).map((m) => m.job),
       actions: [],
@@ -546,12 +659,13 @@ const inspect = {
     if (!wk) return null;
     return {
       title: `Celery ${wk.name}`,
-      explain: 'The main process holds the broker connection and the reserved (prefetched) tasks. A prefork pool of child processes executes them. Click a pool process or the reserved area for details.',
-      refs: ['CEL-CONCURRENCY', 'CEL-PREFETCH', 'CEL-RESERVED', 'CEL-ACK-EARLY', 'CEL-ACK-LATE', 'CEL-KILL', 'CEL-RECONNECT', 'CEL-ETA-PREFETCH', 'CEL-RETRY', 'A6', 'A19', 'A22', 'A23'],
+      explain: 'The main process holds the broker connection and the reserved (prefetched) tasks. A prefork pool of child processes executes them. Click a pool process or the reserved area for details. The add_consumer / cancel_consumer buttons send celery control commands: they change the queues this worker consumes until it restarts, when it goes back to its -Q. Tasks it already reserved from a cancelled queue still run.',
+      refs: ['CEL-CONCURRENCY', 'CEL-PREFETCH', 'CEL-RESERVED', 'CEL-ACK-EARLY', 'CEL-ACK-LATE', 'CEL-KILL', 'CEL-RECONNECT', 'CEL-ETA-PREFETCH', 'CEL-RETRY', 'CEL-WORKER-QUEUES', 'CEL-CONTROL-CONSUMER', 'RMQ-CANCEL', 'A6', 'A19', 'A22', 'A23', 'A27', 'A30'],
       rows: [
         ['Status', wk.status()],
+        ['Queues consumed', wk.queues.join(', ') || '<b class="bad">none</b>'],
         ['Concurrency', `${wk.concurrency} (prefork)`],
-        ['Prefetch count', `${wk.prefetchCount || 'unlimited'} = ${sim.cfg.prefetchMultiplier} × ${wk.concurrency}${wk.scheduled.length ? ` + ${wk.scheduled.length} ETA` : ''}${sim.cfg.etaTaskLimit ? ` (cap ${sim.cfg.etaTaskLimit})` : ''}`],
+        ['Prefetch count', `${wk.prefetchCount || 'unlimited'} = ${sim.cfg.prefetchMultiplier} × ${wk.concurrency}${wk.scheduled.length ? ` + ${wk.scheduled.length} ETA` : ''}${sim.cfg.etaTaskLimit ? ` (cap ${sim.cfg.etaTaskLimit})` : ''}${wk.queues.length > 1 ? `, per queue (${wk.queues.length} consumers)` : ''}`],
         ['ETA tasks held', wk.scheduled.length],
         ['Acks', wk.acksLate ? 'late (after execution)' : 'early (before execution)'],
         ['Reserved', wk.reserved.length],
@@ -567,6 +681,9 @@ const inspect = {
       knobs: [['Slowdown factor', 'slowFactor', 1, 20, 0.5, (v) => `x${v}`]],
       target: wk,
       actions: [
+        ...[DEFAULT_QUEUE, REPORTS_QUEUE].map((q) => wk.queues.includes(q)
+          ? [`cancel_consumer ${q}`, () => wk.cancelConsumer(q)]
+          : [`add_consumer ${q}`, () => wk.addConsumer(q)]),
         ['Warm shutdown (TERM)', () => wk.warmShutdown()],
         ['Cold shutdown (QUIT)', () => wk.coldShutdown()],
         ['kill -9', () => wk.kill()],
@@ -600,8 +717,8 @@ const inspect = {
     if (!wk) return null;
     return {
       title: `${wk.name} · reserved and ETA tasks`,
-      explain: 'Messages the broker has delivered (prefetched) that wait in the worker\'s main process. Reserved tasks wait for a free pool process. ETA tasks (countdown or a retry) wait for their time; each one raises the prefetch count by one so the worker keeps receiving other work. All are unacked at the broker, so if this worker dies they are redelivered elsewhere.',
-      refs: ['CEL-RESERVED', 'CEL-PREFETCH', 'CEL-ETA', 'CEL-ETA-PREFETCH', 'CEL-ETA-LIMIT', 'RMQ-AUTO-REQUEUE', 'A3', 'A18'],
+      explain: 'Messages the broker has delivered (prefetched) that wait in the worker\'s main process. Reserved tasks wait for a free pool process. ETA tasks (countdown or a retry) wait for their time; each one raises the prefetch count by one so the worker keeps receiving other work. All are unacked at the broker, so if this worker dies they are redelivered elsewhere. Open question: the sim applies a raised prefetch to the worker\'s existing consumers; RabbitMQ may apply a per-consumer basic.qos only to consumers created after it (see A27).',
+      refs: ['CEL-RESERVED', 'CEL-PREFETCH', 'CEL-ETA', 'CEL-ETA-PREFETCH', 'CEL-ETA-LIMIT', 'RMQ-AUTO-REQUEUE', 'A3', 'A18', 'A27'],
       rows: [
         ['Reserved', wk.reserved.length],
         ['ETA held', wk.scheduled.length],
@@ -627,7 +744,6 @@ const inspect = {
 export const stack = {
   id: 'celery-rabbitmq-redis',
   name: 'Celery + RabbitMQ + Redis',
-  phase: 'Phase 5: Redis result backend. Next: routing and multiple queues.',
   defaults,
   build,
   scenarios,
@@ -640,7 +756,11 @@ export const stack = {
     const r = sim.redis;
     const m = r.peek(metaKey(id));
     const ttl = r.up ? r.ttl(metaKey(id)) : null;
+    const dead = sim.broker.queues.get('dead-letters')?.ready.find((m) => m.job === job);
+    const xd = dead?.headers['x-death'][0];
     return [
+      ...(xd ? [['x-death', `${xd.reason} in queue "${xd.queue}" at t=${xd.time.toFixed(1)}s (count ${xd.count})`]] : []),
+      ['Task', `${job.task ?? PROCESS}${job.message?.properties.priority != null ? ` (priority ${job.message.properties.priority})` : ''}`],
       ['Result backend', !r.up ? 'Redis down' : m ? `${m.status}${ttl > 0 ? ` (expires in ${ttl.toFixed(0)}s)` : ''}` : 'no key: PENDING'],
     ];
   },
@@ -667,11 +787,17 @@ export const stack = {
       resultLost: rate(now, last, 'resultLost'),
       getTimeout: rate(now, last, 'getTimeout') + rate(now, last, 'getError'),
       getWaiting: sim.producers.reduce((a, x) => a + x.results.waiting.size, 0),
+      deadLettered: rate(now, last, 'deadLettered'),
+      dlq: sim.broker.queues.get('dead-letters')?.ready.length ?? 0,
+      expired: rate(now, last, 'expired'),
+      dropped: rate(now, last, 'dropped'),
+      refused: rate(now, last, 'refused'),
+      discarded: rate(now, last, 'discarded'),
     };
   },
   charts: [
-    { title: 'Messages', lines: [['ready', '#cbd5e1', 'ready'], ['unacked', '#f5b942', 'unacked'], ['reserved', '#a78bfa', 'reserved in workers'], ['scheduled', '#38bdf8', 'ETA held in workers'], ['getWaiting', '#c084fc', 'requests in get()']] },
-    { title: 'Per second', lines: [['published', '#4ea1ff', 'published'], ['completed', '#2dd4bf', 'success'], ['failed', '#fb7185', 'failure'], ['requeued', '#ff8a3d', 'requeued'], ['retried', '#38bdf8', 'retried'], ['revoked', '#94a3b8', 'revoked'], ['lost', '#ef4444', 'lost + failed publish'], ['resultLost', '#f97316', 'result lost'], ['getTimeout', '#c084fc', 'get() errors']] },
+    { title: 'Messages', lines: [['ready', '#cbd5e1', 'ready'], ['unacked', '#f5b942', 'unacked'], ['reserved', '#a78bfa', 'reserved in workers'], ['scheduled', '#38bdf8', 'ETA held in workers'], ['getWaiting', '#c084fc', 'requests in get()'], ['dlq', '#ef4444', 'in dead-letters']] },
+    { title: 'Per second', lines: [['published', '#4ea1ff', 'published'], ['completed', '#2dd4bf', 'success'], ['failed', '#fb7185', 'failure'], ['requeued', '#ff8a3d', 'requeued'], ['retried', '#38bdf8', 'retried'], ['revoked', '#94a3b8', 'revoked'], ['lost', '#ef4444', 'lost + failed publish'], ['resultLost', '#f97316', 'result lost'], ['getTimeout', '#c084fc', 'get() errors'], ['deadLettered', '#b91c1c', 'dead-lettered'], ['expired', '#a16207', 'expired (TTL)'], ['dropped', '#9a3412', 'dropped (max length)'], ['refused', '#be185d', 'refused (reject-publish)'], ['discarded', '#7f1d1d', 'discarded (no DLX)']] },
   ],
   headline(sim) {
     const c = sim.engine.counts;
@@ -693,7 +819,9 @@ export const stack = {
       ['result keys', sim.redis.up ? sim.redis.keyCount : '-'],
       ['in get()', sim.producers.reduce((a, x) => a + x.results.waiting.size, 0)],
       ['results lost', c.resultLost || 0, c.resultLost ? 'bad' : ''],
+      ['dead-lettered', c.deadLettered || 0, c.deadLettered ? 'bad' : ''],
       ['latency', `${avg.toFixed(1)}s`],
+      ...(sim.latencyByTask[REPORT].length ? [['quick / report latency', `${mean(sim.latencyByTask[PROCESS]).toFixed(1)}s / ${mean(sim.latencyByTask[REPORT]).toFixed(1)}s`]] : []),
     ];
   },
 };

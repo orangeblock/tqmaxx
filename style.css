@@ -35,8 +35,6 @@ header {
   background: var(--panel);
 }
 h1 { font-size: 15px; margin: 0; white-space: nowrap; }
-.stack { display: flex; flex-direction: column; font-size: 11px; max-width: 360px; }
-.stack span { color: var(--muted); font-size: 10px; }
 h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); margin: 0 0 8px; }
 h3 { font-size: 14px; margin: 0 0 6px; }
 h4 { font-size: 11px; color: var(--muted); margin: 12px 0 4px; text-transform: uppercase; letter-spacing: .06em; }
@@ -93,6 +91,23 @@ body.no-left { grid-template-columns: 0 1fr 320px; }
 body.no-right { grid-template-columns: 290px 1fr 0; }
 body.no-left.no-right { grid-template-columns: 0 1fr 0; }
 body.no-left #left, body.no-right #right { display: none; }
+
+/* Tabs on each drawer's inner edge, centred on its height; they stay at the window edge when it is closed. */
+.edge-toggle {
+  grid-row: 2 / 4;
+  align-self: center;
+  z-index: 5;
+  width: 16px;
+  height: 52px;
+  padding: 0;
+  font-size: 14px;
+  line-height: 1;
+  color: var(--muted);
+  background: var(--panel);
+}
+.edge-toggle:hover { color: var(--accent); }
+#toggle-left { grid-column: 2; justify-self: start; border-left: none; border-radius: 0 6px 6px 0; }
+#toggle-right { grid-column: 2; justify-self: end; border-right: none; border-radius: 6px 0 0 6px; }
 #zoom { position: absolute; top: 8px; right: 10px; display: flex; gap: 4px; align-items: center; }
 #zoom button { min-width: 28px; padding: 2px 8px; }
 #zoom span { font-size: 10px; color: var(--muted); margin-left: 4px; }

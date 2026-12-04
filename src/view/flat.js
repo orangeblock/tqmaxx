@@ -255,11 +255,13 @@ export class FlatView {
     g.fillText(s, x, y);
   }
 
+  // A job with shape 'round' is drawn as a circle (a second task type).
   token(x, y, size, color, job, { hollow = false, ring = null, alpha = 1 } = {}) {
     const g = this.g;
+    const radius = job?.shape === 'round' ? size / 2 : 2;
     g.globalAlpha = alpha;
     g.beginPath();
-    g.roundRect(x - size / 2, y - size / 2, size, size, 2);
+    g.roundRect(x - size / 2, y - size / 2, size, size, radius);
     if (hollow) {
       g.strokeStyle = color;
       g.lineWidth = 1.5;
@@ -272,7 +274,7 @@ export class FlatView {
       g.strokeStyle = ring;
       g.lineWidth = 1.5;
       g.beginPath();
-      g.roundRect(x - size / 2 - 2, y - size / 2 - 2, size + 4, size + 4, 3);
+      g.roundRect(x - size / 2 - 2, y - size / 2 - 2, size + 4, size + 4, radius + 1);
       g.stroke();
     }
     g.globalAlpha = 1;

@@ -44,6 +44,7 @@ src/
   celery/worker.js    Celery worker node: main process, reserved requests, prefork pool, acks, shutdowns
   celery/producer.js  Celery client (apply_async): protocol 2 message, countdown/expires
   celery/pool.js      kombu producer pool shared by producers and workers (Task.retry): lazy connections, publish retry, confirms
+  celery/routing.js   task_routes, -Q, queue declaration and priorities for the two task types
   celery/backend.js   Redis result backend: state writes with the retry policy, AsyncResult.get() over pub/sub
   redis/server.js     Redis server: keys with TTLs, pub/sub, RDB/AOF persistence, crash/restart
   redis/client.js     redis-py style connection: lazy connect, socket timeout
@@ -127,12 +128,15 @@ Each phase ends with something that works in the browser, headless tests for the
 - Links to Redis have their own latency setting (0.1 s), since the AMQP latency is exaggerated to make frames visible.
 - Not modelled: `result_backend_always_retry`, `result_extended`, `AsyncResult.forget`, Redis `maxmemory` eviction (phase 8).
 
-### Phase 6: Routing and multiple queues
-- `task_routes`; direct, topic and fanout exchanges.
-- Workers subscribed to specific queues (`-Q`).
-- Priorities (`x-max-priority`, classic queues).
-- Queue arguments: `x-max-length` + overflow modes, message TTL, **DLX + `Reject(requeue=False)`**. This is where the DLQ belongs.
-- Scenario: one slow queue starving others when workers share queues.
+### Phase 6: Routing and multiple queues (done; see semantics.md for what is modelled)
+- Two task types: quick tasks and slow reports (drawn as circles). `task_routes` can send reports to queue "reports", created on first use with a direct exchange of the same name. Producers and workers declare what they use (A26).
+- Direct, fanout and topic exchanges in the broker (tested; Celery's own routing uses direct only). Redeclaring with other arguments fails with PRECONDITION_FAILED.
+- Workers `-Q`: default queue, both queues, or a dedicated reports worker. Each queue is its own consumer with the full prefetch (A27).
+- Priorities: `task_queue_max_priority` (scenario setting only, since `x-max-priority` cannot change on an existing queue) and `priority=` per task type.
+- Policy on task queues: max-length with drop-head / reject-publish / reject-publish-dlx, message TTL (head-only expiry), dead-letter exchange `dlx` into queue `dead-letters` (A29). A publish nack raises at once (A28).
+- `raise Reject(exc, requeue=False)`: dead-lettered with acks_late, FAILURE stored either way.
+- Scenarios: shared queue starvation, split queues, unconsumed queue, two queues double prefetch, priorities and prefetch, max-length, TTL + DLQ, Reject + DLQ.
+- Not modelled: headers exchanges, per-message `expiration`, `task_default_priority`, `Reject(requeue=True)`, `apply_async(queue=)`. Open question: whether a later `basic.qos` reaches existing consumers (affects CEL-ETA-PREFETCH; see A27).
 
 ### Phase 7: Scaling at every level
 - **Producers:** replica count and burst patterns.

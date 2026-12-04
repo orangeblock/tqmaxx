@@ -15,6 +15,7 @@ export class Publisher extends AmqpClient {
   }
 
   onConnected(conn) {
+    conn.send('client', { type: 'declare', queues: [{ name: 'celery', args: null }] });
     this.seq = 0;
     this.unconfirmed.clear();
     if (this.sim.cfg.confirms) conn.send('client', { type: 'confirm.select' });
@@ -49,7 +50,7 @@ export class Publisher extends AmqpClient {
     this.stats.sent++;
     if (this.sim.cfg.confirms) this.unconfirmed.set(seq, job);
     this.conn.send('client', {
-      type: 'publish', exchange: '', routingKey: 'tasks', msg, // ref: AMQP-DEFAULT-EXCHANGE
+      type: 'publish', exchange: '', routingKey: 'celery', msg, // ref: AMQP-DEFAULT-EXCHANGE
       // ref: RMQ-PUBLISH-INTERRUPTION: written to the socket but never reached the broker
       onDrop: () => engine.lose(job, 'publish was on the wire when the connection died'),
     });
@@ -89,7 +90,8 @@ export class Consumer extends AmqpClient {
   onConnected(conn) {
     const c = this.sim.cfg;
     this.autoAck = c.ackMode === 'auto';
-    conn.send('client', { type: 'consume', queue: 'tasks', prefetch: c.prefetch, autoAck: this.autoAck });
+    conn.send('client', { type: 'declare', queues: [{ name: 'celery', args: null }] });
+    conn.send('client', { type: 'consume', queue: 'celery', prefetch: c.prefetch, autoAck: this.autoAck });
   }
 
   onFrame(conn, f) {
