@@ -4,7 +4,7 @@
 import { AmqpClient } from '../amqp/client.js';
 import { ProducerPool, uuid } from './pool.js';
 import { taskMessage } from './producer.js';
-import { ResultBackend, records, BACKEND_RETRY } from './backend.js';
+import { ResultBackend, records, BACKEND_RETRY, metaKey, taskId } from './backend.js';
 import { REPORT, declareFrame, workerQueues } from './routing.js';
 
 const SPAWN_TIME = 0.5; // ref: A8
@@ -33,6 +33,9 @@ export class CeleryWorker extends AmqpClient {
   startPool() {
     this.concurrency = this.sim.cfg.concurrency;
     this.queues = workerQueues(this.sim.cfg, this.index); // ref: CEL-WORKER-QUEUES (-Q is read at start)
+    this.stateDb = this.sim.cfg.workerStateDb;
+    this.revoked = this.loadRevoked();
+    this.mingled = false;
     this.children = [];
     for (let i = 0; i < this.concurrency; i++) this.children.push(this.newChild(0));
   }
@@ -69,6 +72,55 @@ export class CeleryWorker extends AmqpClient {
     // the worker declares the queues it consumes (ref: CEL-DECLARE, A26), one consumer each (ref: A27)
     for (const q of this.queues) conn.send('client', declareFrame(this.sim.cfg, q));
     conn.send('client', { type: 'consume', queues: this.queues, prefetch: this.sentPrefetch, autoAck: false });
+    if (!this.mingled) this.mingle();
+  }
+
+  // ---------- revoked task ids ----------
+
+  // --statedb: the revoked ids saved by this node name at its last normal exit. ref: CEL-STATEDB, A31
+  loadRevoked() {
+    const saved = this.stateDb ? this.sim.stateDb.get(this.name) : null;
+    if (saved?.size) this.engine.log('info', `${this.name}: loaded ${saved.size} revoked id(s) from --statedb`);
+    return new Set(saved ?? []);
+  }
+
+  saveRevoked() {
+    if (!this.stateDb) return;
+    this.sim.stateDb.set(this.name, new Set(this.revoked));
+    this.engine.log('info', `${this.name}: saved ${this.revoked.size} revoked id(s) to --statedb`);
+  }
+
+  // At startup the worker swaps revoked ids with the other workers. ref: CEL-MINGLE, A31
+  mingle() {
+    this.mingled = true;
+    const peers = this.sim.workers.filter((w) => w !== this && w.answersControl);
+    if (!peers.length) return;
+    const mine = [...this.revoked];
+    for (const p of peers) {
+      for (const id of p.revoked) this.revoked.add(id);
+      for (const id of mine) p.revoked.add(id);
+    }
+    this.engine.log('info', `${this.name}: mingle synced with ${peers.length} worker(s), ${this.revoked.size} revoked id(s)`);
+  }
+
+  // A revoke broadcast. The id is remembered; a task this worker is not running is marked
+  // REVOKED in the backend unless it already finished or another worker started it.
+  // ref: CEL-REVOKE
+  receiveRevoke(jobs) {
+    for (const job of jobs) {
+      const id = taskId(job);
+      if (!id) continue;
+      this.revoked.add(id);
+      if (this.children.some((c) => c.task?.req.msg.job === job)) continue;
+      this.backend.ensure([['GET', metaKey(id)]], null, ([m]) => {
+        const st = m?.status ?? 'PENDING';
+        if (st === 'PENDING' || st === 'RETRY') this.mainWrite(job, 'REVOKED', { msg: 'revoked' });
+      }, () => {});
+    }
+  }
+
+  get answersControl() {
+    return this.process === 'running' && this.connected && !this.shutdown;
   }
 
   // celery control add_consumer / cancel_consumer: change the consumed queues at runtime.
@@ -99,7 +151,7 @@ export class CeleryWorker extends AmqpClient {
   }
 
   controllable(cmd) {
-    if (this.process === 'running' && this.connected && !this.shutdown) return true;
+    if (this.answersControl) return true;
     this.engine.log('warn', `${cmd}: no reply from ${this.name} (not connected to the broker)`);
     return false;
   }
@@ -125,6 +177,7 @@ export class CeleryWorker extends AmqpClient {
     if (f.type !== 'deliver') return;
     const req = { tag: f.tag, msg: f.msg, conn, queue: f.queue };
     const h = f.msg.headers || {};
+    if (h.id && this.revoked.has(h.id)) return this.revoke(req, 'revoked'); // ref: CEL-REVOKE
     if (this.expired(req)) return this.revoke(req, 'expired on receipt');
     if (h.eta != null && h.eta > this.engine.time) return this.hold(req, h.eta);
     // ref: CEL-RESERVED
@@ -139,7 +192,7 @@ export class CeleryWorker extends AmqpClient {
     return exp != null && this.engine.time >= exp;
   }
 
-  // ref: CEL-EXPIRES, A14
+  // ref: CEL-EXPIRES, CEL-REVOKE, A14
   revoke(req, why) {
     const job = req.msg.job;
     this.settle(req, 'ack');
@@ -177,7 +230,8 @@ export class CeleryWorker extends AmqpClient {
       while (child.state === 'idle' && this.reserved.length) {
         const req = this.reserved.shift();
         // ref: A16
-        if (this.expired(req)) this.revoke(req, 'expired before it started');
+        if (this.revoked.has(req.msg.headers?.id)) this.revoke(req, 'revoked before it started'); // ref: CEL-REVOKE
+        else if (this.expired(req)) this.revoke(req, 'expired before it started');
         else this.execute(child, req);
       }
     }
@@ -530,10 +584,12 @@ export class CeleryWorker extends AmqpClient {
     super.restart();
   }
 
-  // ref: CEL-WARM-SHUTDOWN
-  warmShutdown() {
+  // ref: CEL-WARM-SHUTDOWN. With restart, a process manager starts the same node again
+  // once it has exited (like systemctl restart). ref: A31
+  warmShutdown({ restart = false } = {}) {
     if (this.shutdown || this.process !== 'running') return;
     this.shutdown = 'warm';
+    this.restartInPlace = restart;
     this.engine.log('info', `${this.name}: warm shutdown, finishing executing tasks`);
     if (this.children.every((ch) => !ch.task)) this.exit('warm shutdown complete');
   }
@@ -546,12 +602,20 @@ export class CeleryWorker extends AmqpClient {
     this.exit('cold shutdown');
   }
 
+  // A normal exit runs Python's atexit handlers, which write --statedb. ref: CEL-STATEDB
   exit(reason) {
-    this.removed = true;
+    this.saveRevoked();
     this.process = 'dead';
     this.conn?.close('client', { reason });
     this.publisher.closeAll(reason);
     this.closeBackends(reason);
+    if (this.restartInPlace) {
+      this.restartInPlace = false;
+      this.shutdown = null;
+      this.engine.after(1, () => this.restart());
+      return;
+    }
+    this.removed = true;
     this.sim.removeWorker(this);
   }
 

@@ -9,6 +9,8 @@ import { CeleryProducer, RETRY_POLICY } from '../celery/producer.js';
 import { rate } from '../core/sim.js';
 import { heartbeatOf } from '../amqp/client.js';
 import { RedisServer } from '../redis/server.js';
+import { CeleryBeat } from '../celery/beat.js';
+import { Autoscaler } from '../k8s/autoscaler.js';
 import { metaKey, taskId } from '../celery/backend.js';
 import { PROCESS, REPORT, DEFAULT_QUEUE, REPORTS_QUEUE } from '../celery/routing.js';
 
@@ -55,6 +57,7 @@ const defaults = {
   reportShare: 0, // app behaviour: share of apply_async calls that send app.tasks.report
   reportTime: 8, // app behaviour: mean duration of a report task
   reportRoute: 'off', // ref: CEL-TASK-ROUTES ('off' | 'reports': task_routes sends reports to queue 'reports')
+  workerStateDb: false, // ref: CEL-STATEDB (celery worker --statedb)
   workerQueues: 'default', // ref: CEL-WORKER-QUEUES ('default' | 'both' | 'dedicated': worker slot 1 runs -Q reports)
   maxPriority: 0, // ref: CEL-PRIORITY (task_queue_max_priority; 0 = no priority queues)
   processPriority: -1, // ref: CEL-PRIORITY (-1 = not set)
@@ -63,6 +66,16 @@ const defaults = {
   queueOverflow: 'drop-head', // ref: RMQ-MAXLENGTH
   queueMessageTtl: 0, // ref: RMQ-TTL (seconds; 0 = none)
   deadLetter: false, // ref: RMQ-DLX, A29
+  beatCount: 0, // celery beat processes (0 = none)
+  beatInterval: 20, // ref: CEL-BEAT-INTERVAL (schedule entry 'report': every N seconds)
+  autoscale: false, // KEDA ScaledObject on the worker Deployment (scenario setting)
+  autoscaleTarget: 20, // ref: KEDA-RABBITMQ (value: messages per replica)
+  autoscaleMin: 1,
+  autoscaleMax: 8,
+  autoscaleProtocol: 'amqp', // ref: KEDA-RABBITMQ ('amqp' counts ready only, 'http' adds unacked)
+  scaleDownWindow: 300, // ref: HPA-BEHAVIOR
+  podStartDelay: 15, // ref: A32
+  terminationGrace: 30, // ref: K8S-TERMINATION
   taskTime: 0.8,
   taskErrorRate: 0.02,
   restartDelay: 10,
@@ -79,11 +92,42 @@ function build(sim) {
   sim.redis = new RedisServer(sim);
   sim.downstream = new Downstream(sim);
   sim.producers = [];
+  sim.beats = [];
+  sim.beatRuns = [];
   sim.workers = [];
   sim.latencyByTask = { [PROCESS]: [], [REPORT]: [] };
+  sim.stateDb = new Map(); // --statedb files, one per worker node name
   let pN = 0, wN = 0;
 
-  sim.find = (id) => [sim.broker, sim.redis, sim.downstream, ...sim.producers, ...sim.workers].find((x) => x.id === id);
+  sim.find = (id) => [sim.broker, sim.redis, sim.downstream, sim.autoscaler, ...sim.producers, ...sim.beats, ...sim.workers].find((x) => x?.id === id);
+  let bN = 0;
+  sim.addBeat = () => {
+    const b = new CeleryBeat(sim, `beat-${++bN}`);
+    sim.beats.push(b);
+    sim.engine.log(sim.beats.filter((x) => x.process === 'running').length > 1 ? 'error' : 'info', `${b.name}: celery beat started`);
+    return b;
+  };
+  sim.setBeatCount = (n) => {
+    for (let i = sim.beats.length; i < n; i++) sim.addBeat();
+    for (const b of sim.beats.slice(n)) {
+      b.stop();
+      sim.engine.log('info', `${b.name}: celery beat stopped`);
+    }
+    sim.beats = sim.beats.slice(0, n);
+  };
+  // Deleting the ScaledObject leaves the worker Deployment at its current replica count.
+  // ref: KEDA-RESTORE-REPLICAS
+  sim.setAutoscale = (on) => {
+    if (on === !!sim.autoscaler) return;
+    if (on) {
+      sim.autoscaler = new Autoscaler(sim);
+      sim.engine.log('info', `KEDA ScaledObject created: the HPA checks queue 'celery' every ${sim.autoscaler.syncPeriod}s`);
+    } else {
+      sim.autoscaler.stop();
+      sim.autoscaler = null;
+      sim.engine.log('info', 'KEDA ScaledObject deleted: the workers stay at their current count');
+    }
+  };
   sim.addProducer = () => {
     const p = new CeleryProducer(sim, `app-${++pN}`);
     sim.producers.push(p);
@@ -116,6 +160,18 @@ function build(sim) {
     for (const p of sim.producers.slice(n)) p.stop();
     sim.producers = sim.producers.slice(0, n);
   };
+  // AsyncResult.revoke() / app.control.revoke([...]): a broadcast through the broker to the
+  // workers connected at that moment. ref: CEL-REVOKE, A30
+  sim.revoke = (jobs) => {
+    if (!sim.broker.up) {
+      sim.engine.log('error', 'revoke: broker unreachable, broadcast not sent');
+      return;
+    }
+    const to = sim.workers.filter((x) => x.answersControl);
+    to.forEach((x) => x.receiveRevoke(jobs));
+    sim.engine.log('warn', `revoke: ${jobs.length} task id(s) broadcast to ${to.length} worker(s)`);
+    for (const j of jobs) sim.engine.jobLog(j, `AsyncResult.revoke(): broadcast to ${to.map((x) => x.name).join(', ') || 'no worker'}`);
+  };
   sim.spike = (mult, seconds) => {
     sim.rateMultiplier = mult;
     sim.engine.log('warn', `Traffic x${mult} for ${seconds}s`);
@@ -127,9 +183,17 @@ function build(sim) {
 
   for (let i = 0; i < c.producerCount; i++) sim.addProducer();
   for (let i = 0; i < c.workerCount; i++) sim.addWorker();
+  for (let i = 0; i < c.beatCount; i++) sim.addBeat();
+  sim.autoscaler = c.autoscale ? new Autoscaler(sim) : null;
 }
 
 const at = (sim, t, fn) => sim.engine.after(t, fn);
+
+// Tasks not yet started, from one queue or all: still in the queue, or held in a worker (ETA or reserved).
+const notStarted = (sim, queue = null) => [
+  ...sim.workers.flatMap((w) => [...w.scheduled, ...w.reserved].filter((r) => !queue || r.queue === queue).map((r) => r.msg.job)),
+  ...[...sim.broker.queues.values()].filter((q) => !q.dlq && (!queue || q.name === queue)).flatMap((q) => q.ready.map((m) => m.job)),
+];
 const w = (sim, i) => sim.workers[i];
 
 const scenarios = [
@@ -428,6 +492,45 @@ const scenarios = [
     refs: ['CEL-REJECT', 'RMQ-DLX', 'RMQ-NACK', 'CEL-ACK-LATE'],
   },
   {
+    id: 'revoke-restart',
+    name: 'Revoked tasks run after all workers restart',
+    watch: 'Every task is sent with countdown=30, so the workers hold them in memory, unacked, until their ETA. At t=12s the app revokes every task not yet run: the workers store the ids in memory and will skip those tasks at their ETA. At t=16s both workers are killed (OOM, deploy, node loss): their held tasks go back to the queue, and the restarted processes have empty revoked lists and nobody to sync with, so the revoked tasks run after all. (A revoked task still waiting in the queue is discarded as soon as a worker receives it, so the risk is in tasks a worker already holds.) --statedb does not help after a kill: it is written only at a normal exit. Turn it on, use "Restart in place" on each worker instead, and the revoked ids survive.',
+    cfg: { publishRate: 2, countdown: 30, restartDelay: 3 },
+    refs: ['CEL-REVOKE', 'CEL-ETA', 'CEL-MINGLE', 'CEL-STATEDB', 'A31'],
+    setup: (sim) => {
+      at(sim, 12, () => sim.revoke(notStarted(sim)));
+      at(sim, 16, () => sim.workers.forEach((x) => x.kill()));
+    },
+  },
+  {
+    id: 'revoke-mingle',
+    name: 'Revoke, then a new worker joins (mingle)',
+    watch: 'Tasks are sent with countdown=30 and held by worker-1. At t=12s the app revokes them all. At t=16s worker-2 starts: it missed the revoke broadcast, but at startup it asks the running workers for their revoked ids (mingle). At t=20s worker-1 is killed: its held tasks go back to the queue and worker-2 skips them. Kill worker-1 before t=16s and worker-2 has nobody to ask, so the revoked tasks run.',
+    cfg: { publishRate: 2, countdown: 30, workerCount: 1, restartDelay: 30 },
+    refs: ['CEL-REVOKE', 'CEL-ETA', 'CEL-MINGLE', 'A31'],
+    setup: (sim) => {
+      at(sim, 12, () => sim.revoke(notStarted(sim)));
+      at(sim, 16, () => sim.addWorker());
+      at(sim, 20, () => sim.workers[0].kill());
+    },
+  },
+  {
+    id: 'beat-duplicate',
+    name: 'celery beat running twice',
+    watch: 'celery beat sends app.tasks.report (circles) every 20s. At t=30s a second beat starts: a Deployment with replicas: 2, or celery worker -B on two workers. Each beat keeps its own schedule, so from then on every report is sent and run twice. Celery requires a single beat per schedule; it has no lock of its own.',
+    cfg: { beatCount: 1, publishRate: 1, reportTime: 3 },
+    refs: ['CEL-BEAT', 'CEL-BEAT-INTERVAL'],
+    setup: (sim) => at(sim, 30, () => sim.addBeat()),
+  },
+  {
+    id: 'autoscale',
+    name: 'Queue-length autoscaling (KEDA + HPA)',
+    watch: 'One worker, scaled by KEDA on the length of queue "celery" (20 messages per replica). At t=20s traffic triples for 60s. The HPA checks every 15s, new pods need 15s to start, and each new worker grabs its full prefetch at once. KEDA reads the queue over AMQP, so prefetched (unacked) messages are invisible to it. After the spike, scale-down waits for the stabilization window (60s here; the HPA default is 300s), then removes pods: SIGTERM starts a warm shutdown, and a worker still running a long report (circles) after 30s is SIGKILLed, losing it with early ack. Click the autoscaler to change its settings.',
+    cfg: { autoscale: true, workerCount: 1, reportShare: 0.1, reportTime: 20, scaleDownWindow: 60 },
+    refs: ['KEDA-RABBITMQ', 'HPA-ALGORITHM', 'HPA-BEHAVIOR', 'K8S-TERMINATION', 'CEL-WARM-SHUTDOWN', 'CEL-PREFETCH', 'A32'],
+    setup: (sim) => at(sim, 20, () => sim.spike(3, 60)),
+  },
+  {
     id: 'spike',
     name: 'Traffic spike',
     watch: 'At t=5s traffic jumps x3 for 25s, beyond the capacity of 4 pool processes. The backlog grows in the queue and drains afterwards. Try adding workers during the spike.',
@@ -439,6 +542,7 @@ const scenarios = [
 const knobs = [
   { group: 'Celery producers (your app)' },
   { label: 'Producer replicas', min: 0, max: 6, step: 1, get: (s) => s.producers.length, set: (s, v) => s.setProducerCount(v) },
+  { label: 'celery beat processes', min: 0, max: 2, step: 1, ref: 'CEL-BEAT', get: (s) => s.beats.length, set: (s, v) => s.setBeatCount(v) },
   { key: 'publishRate', label: 'apply_async calls per second (total)', min: 0, max: 20, step: 0.5 },
   { key: 'persistent', label: 'task_default_delivery_mode persistent', bool: true, ref: 'CEL-DELIVERY-MODE' },
   { key: 'confirms', label: 'confirm_publish (new connections)', bool: true, ref: 'KOMBU-CONFIRM-PUBLISH' },
@@ -465,6 +569,7 @@ const knobs = [
   { key: 'deadLetter', label: "Policy: dead-letter-exchange 'dlx'", bool: true, ref: 'RMQ-DLX' },
   { group: 'Celery workers' },
   { label: 'Workers', min: 0, max: 8, step: 1, get: (s) => s.workers.filter((x) => !x.shutdown).length, set: (s, v) => s.setWorkerCount(v) },
+  { label: 'KEDA autoscaling on queue length', bool: true, ref: 'KEDA-SCALEDOBJECT', get: (s) => !!s.autoscaler, set: (s, v) => s.setAutoscale(v) },
   { key: 'concurrency', label: 'concurrency (on restart)', min: 1, max: 8, step: 1, ref: 'CEL-CONCURRENCY' },
   { key: 'prefetchMultiplier', label: 'worker_prefetch_multiplier (on restart)', min: 0, max: 16, step: 1, ref: 'CEL-PREFETCH' },
   { key: 'acksLate', label: 'task_acks_late (on restart)', bool: true, ref: 'CEL-ACK-LATE' },
@@ -475,6 +580,7 @@ const knobs = [
   { key: 'maxTasksPerChild', label: 'worker_max_tasks_per_child (0 = none)', min: 0, max: 50, step: 1, ref: 'CEL-MAX-TASKS-PER-CHILD' },
   { key: 'etaTaskLimit', label: 'worker_eta_task_limit (0 = none)', min: 0, max: 50, step: 1, ref: 'CEL-ETA-LIMIT' },
   { key: 'retryOnWorkerLost', label: 'task_retry_on_worker_lost', bool: true, ref: 'CEL-RETRY-ON-WORKER-LOST' },
+  { key: 'workerStateDb', label: '--statedb (on restart)', bool: true, ref: 'CEL-STATEDB' },
   { group: 'Result backend (Redis)' },
   { key: 'trackStarted', label: 'task_track_started', bool: true, ref: 'CEL-TRACK-STARTED' },
   { key: 'ignoreResult', label: 'task_ignore_result', bool: true, ref: 'CEL-IGNORE-RESULT' },
@@ -600,7 +706,7 @@ const inspect = {
         ['Requeued / discarded without a DLX (all queues)', `${b.stats.requeued} / ${b.stats.discarded}`],
       ],
       jobs: msgs.slice(0, 20).map((m) => m.job),
-      actions: [],
+      actions: q.dlq ? [] : [['app.control.revoke(all not started)', () => sim.revoke(notStarted(sim, q.name))]],
     };
   },
   connection: (sim, ref) => {
@@ -659,8 +765,8 @@ const inspect = {
     if (!wk) return null;
     return {
       title: `Celery ${wk.name}`,
-      explain: 'The main process holds the broker connection and the reserved (prefetched) tasks. A prefork pool of child processes executes them. Click a pool process or the reserved area for details. The add_consumer / cancel_consumer buttons send celery control commands: they change the queues this worker consumes until it restarts, when it goes back to its -Q. Tasks it already reserved from a cancelled queue still run.',
-      refs: ['CEL-CONCURRENCY', 'CEL-PREFETCH', 'CEL-RESERVED', 'CEL-ACK-EARLY', 'CEL-ACK-LATE', 'CEL-KILL', 'CEL-RECONNECT', 'CEL-ETA-PREFETCH', 'CEL-RETRY', 'CEL-WORKER-QUEUES', 'CEL-CONTROL-CONSUMER', 'RMQ-CANCEL', 'A6', 'A19', 'A22', 'A23', 'A27', 'A30'],
+      explain: 'The main process holds the broker connection and the reserved (prefetched) tasks. A prefork pool of child processes executes them. Click a pool process or the reserved area for details. The add_consumer / cancel_consumer buttons send celery control commands: they change the queues this worker consumes until it restarts, when it goes back to its -Q. Tasks it already reserved from a cancelled queue still run. Revoked task ids live in this process\'s memory: a worker that starts syncs them from the others (mingle), and --statedb saves them at a normal exit. "Restart in place" restarts the same node, like systemctl restart.',
+      refs: ['CEL-CONCURRENCY', 'CEL-PREFETCH', 'CEL-RESERVED', 'CEL-ACK-EARLY', 'CEL-ACK-LATE', 'CEL-KILL', 'CEL-RECONNECT', 'CEL-ETA-PREFETCH', 'CEL-RETRY', 'CEL-WORKER-QUEUES', 'CEL-CONTROL-CONSUMER', 'RMQ-CANCEL', 'CEL-REVOKE', 'CEL-MINGLE', 'CEL-STATEDB', 'A6', 'A19', 'A22', 'A23', 'A27', 'A30', 'A31'],
       rows: [
         ['Status', wk.status()],
         ['Queues consumed', wk.queues.join(', ') || '<b class="bad">none</b>'],
@@ -677,6 +783,7 @@ const inspect = {
         ['Retry publish pool', `${wk.publisher.inUse} in use / ${wk.publisher.slots.length} open`],
         ['Processes writing a state', wk.children.filter((ch) => ch.task?.phase === 'storing').length],
         ['States lost (backend)', wk.stats.resultLost],
+        ['Revoked ids in memory', `${wk.revoked.size}${wk.stateDb ? ' (saved to --statedb on exit)' : ''}`],
       ],
       knobs: [['Slowdown factor', 'slowFactor', 1, 20, 0.5, (v) => `x${v}`]],
       target: wk,
@@ -684,6 +791,7 @@ const inspect = {
         ...[DEFAULT_QUEUE, REPORTS_QUEUE].map((q) => wk.queues.includes(q)
           ? [`cancel_consumer ${q}`, () => wk.cancelConsumer(q)]
           : [`add_consumer ${q}`, () => wk.addConsumer(q)]),
+        ['Restart in place', () => wk.warmShutdown({ restart: true })],
         ['Warm shutdown (TERM)', () => wk.warmShutdown()],
         ['Cold shutdown (QUIT)', () => wk.coldShutdown()],
         ['kill -9', () => wk.kill()],
@@ -728,6 +836,58 @@ const inspect = {
       jobs: [...wk.reserved, ...wk.scheduled].map((r) => r.msg.job),
     };
   },
+  beat: (sim, ref) => {
+    const b = sim.find(ref.id);
+    if (!b) return null;
+    const running = sim.beats.filter((x) => x.process === 'running');
+    const recent = sim.beatRuns.filter((t) => sim.time - t < b.interval).length;
+    return {
+      title: `celery beat ${b.name}`,
+      explain: 'The scheduler. It sends app.tasks.report every interval seconds through the same producer pool as apply_async; workers then run it like any other task. Celery requires a single beat per schedule: each beat process keeps its own schedule and last-run times, so a second one (two replicas, or celery worker -B on two workers) sends every run twice.',
+      refs: ['CEL-BEAT', 'CEL-BEAT-INTERVAL', 'CEL-POOL', 'CEL-PUBLISH-RETRY'],
+      rows: [
+        ['Status', b.status()],
+        ['Schedule', `'report': app.tasks.report every ${b.interval}s`],
+        ['Runs sent by this beat', b.runs],
+        ['Beat processes running', running.length > 1 ? `<b class="bad">${running.length}</b>` : running.length],
+        [`Reports sent in the last ${b.interval}s (all beats)`, recent > 1 ? `<b class="bad">${recent}</b> (should be 1)` : recent],
+        ['Pool', `${b.inUse} in use / ${b.pool.length} open`],
+        ['OperationalError raised', b.stats.errors],
+      ],
+      knobs: [['Interval (s)', 'interval', 5, 120, 1, (v) => `${v}s`]],
+      target: b,
+      actions: [
+        ['Start another beat', () => sim.addBeat()],
+        ['Kill process', () => b.kill()],
+        [toggle(b.partitioned, 'Heal partition', 'Partition'), () => b.setPartitioned(!b.partitioned)],
+      ],
+    };
+  },
+  autoscaler: (sim) => {
+    const a = sim.autoscaler;
+    if (!a) return null;
+    return {
+      title: 'Autoscaler: KEDA RabbitMQ scaler + HPA',
+      explain: `Kubernetes scales the worker Deployment on the length of queue "${a.queue}". Every ${a.syncPeriod}s the HPA asks KEDA for the metric and wants ceil(messages / ${a.value}) replicas, ignoring changes within 10%. Scale-up is immediate (at most double, or +4, per step); scale-down uses the highest recommendation of the last ${a.downWindow}s. New pods take ${a.podStartDelay}s to start. A removed pod gets SIGTERM, which Celery treats as a warm shutdown, and SIGKILL ${a.grace}s later if it is still running a task. Over AMQP, KEDA sees only ready messages, not the ones workers have prefetched. Changing Workers by hand works like kubectl scale: the HPA sets its own count at its next check. Turning autoscaling off deletes the ScaledObject and leaves the workers at their current count.`,
+      refs: ['KEDA-RABBITMQ', 'KEDA-SCALEDOBJECT', 'KEDA-RESTORE-REPLICAS', 'HPA-SYNC', 'HPA-ALGORITHM', 'HPA-BEHAVIOR', 'K8S-TERMINATION', 'CEL-WARM-SHUTDOWN', 'A32'],
+      rows: [
+        ['Metric', `${a.metric} message(s) (${a.countUnacked ? 'ready + unacked: http' : 'ready only: amqp'})`],
+        ['Recommended / current replicas', `${a.desired} / ${a.replicas}${a.starting ? ` (${a.starting} starting)` : ''}`],
+        ['Min / max replicas', `${a.minReplicas} / ${a.maxReplicas}`],
+        ['Last decision', a.last],
+        ['Pods added / removed / SIGKILLed', `${a.stats.up} / ${a.stats.down} / ${a.stats.killed}`],
+      ],
+      knobs: [
+        ['value (messages per replica)', 'value', 1, 100, 1, (v) => v],
+        ['minReplicaCount', 'minReplicas', 1, 8, 1, (v) => v],
+        ['maxReplicaCount', 'maxReplicas', 1, 16, 1, (v) => v],
+        ['Scale-down stabilization (s)', 'downWindow', 0, 300, 15, (v) => `${v}s`],
+        ['terminationGracePeriodSeconds', 'grace', 5, 120, 5, (v) => `${v}s`],
+      ],
+      target: a,
+      actions: [[a.countUnacked ? 'Use protocol amqp (ready only)' : 'Use protocol http (ready + unacked)', () => { a.countUnacked = !a.countUnacked; }]],
+    };
+  },
   downstream: (sim) => ({
     title: 'Downstream API',
     explain: 'Your own dependency (database, HTTP API) that tasks call. Not part of the stack; it is here to create slow or failing work.',
@@ -764,12 +924,16 @@ export const stack = {
       ['Result backend', !r.up ? 'Redis down' : m ? `${m.status}${ttl > 0 ? ` (expires in ${ttl.toFixed(0)}s)` : ''}` : 'no key: PENDING'],
     ];
   },
+  // Actions on a message: revoke it by task id.
+  jobActions(sim, job) {
+    return taskId(job) ? [['AsyncResult.revoke()', () => sim.revoke([job])]] : [];
+  },
   globalActions: [['Restart workers (apply settings)', (sim) => sim.rollingRestart()]],
   layout: (sim) => [
-    { w: 0.14, items: sim.producers },
+    { w: 0.14, items: [...sim.producers, ...sim.beats] },
     { w: 0.4, items: [sim.broker, sim.redis], split: [0.7, 0.3] },
     { w: 0.3, items: sim.workers },
-    { w: 0.16, items: [sim.downstream] },
+    { w: 0.16, items: [sim.autoscaler, sim.downstream].filter(Boolean) },
   ],
   sample(sim, now, last) {
     return {

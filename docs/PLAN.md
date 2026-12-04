@@ -44,6 +44,8 @@ src/
   celery/worker.js    Celery worker node: main process, reserved requests, prefork pool, acks, shutdowns
   celery/producer.js  Celery client (apply_async): protocol 2 message, countdown/expires
   celery/pool.js      kombu producer pool shared by producers and workers (Task.retry): lazy connections, publish retry, confirms
+  celery/beat.js      celery beat: one interval schedule entry, publishing through the producer pool
+  k8s/autoscaler.js   KEDA RabbitMQ scaler + HPA scaling the worker Deployment
   celery/routing.js   task_routes, -Q, queue declaration and priorities for the two task types
   celery/backend.js   Redis result backend: state writes with the retry policy, AsyncResult.get() over pub/sub
   redis/server.js     Redis server: keys with TTLs, pub/sub, RDB/AOF persistence, crash/restart
@@ -138,23 +140,20 @@ Each phase ends with something that works in the browser, headless tests for the
 - Scenarios: shared queue starvation, split queues, unconsumed queue, two queues double prefetch, priorities and prefetch, max-length, TTL + DLQ, Reject + DLQ.
 - Not modelled: headers exchanges, per-message `expiration`, `task_default_priority`, `Reject(requeue=True)`, `apply_async(queue=)`. Open question: whether a later `basic.qos` reaches existing consumers (affects CEL-ETA-PREFETCH; see A27).
 
-### Phase 7: Scaling at every level
-- **Producers:** replica count and burst patterns.
-- **Queues:** splitting by task type and sharding.
-- **Workers:** `--autoscale max,min` inside a node, plus an external autoscaler on queue depth (KEDA-like) with lag and cooldown. Show oscillation.
-- **Broker:** RabbitMQ cluster nodes, classic vs **quorum** queues, queue leader placement, leader failover on node loss, quorum `delivery-limit`.
-- **Backend:** Redis replica and failover (keep this minimal).
+### Phase 7: Revoke, beat and autoscaling (done; see semantics.md for what is modelled)
+- Revoke by task id (message inspector, or "revoke all ready" on a queue): a broadcast to connected workers, an in-memory revoked list, REVOKED marked in the backend, mingle at worker startup, `--statedb` written only at a normal exit (A31). "Restart in place" restarts a worker under the same node name.
+- celery beat with one interval entry (`app.tasks.report`); a second beat sends every run twice.
+- KEDA RabbitMQ scaler + HPA on queue "celery": 15 s sync, ceil(messages / value), 10% tolerance, scale-up limits, scale-down stabilization window, 15 s pod start (A32), SIGTERM then SIGKILL after the grace period. Over `amqp` prefetched messages are not counted. Settings live in the autoscaler's inspector; it exists only in its scenario.
+- Scenarios: revoke + restart, revoke + mingle, beat twice, autoscaling.
+- Not modelled: `revoke(terminate=True)`, revoke limits, crontab schedules, scale to zero.
 
-### Phase 8: Flow control and failure modes
-- RabbitMQ memory and disk alarms → blocked publishers.
-- Network partitions between specific components.
-- Poison messages and redelivery loops (quorum delivery-limit vs classic infinite loop).
-- Duplicate execution via heartbeat timeout or partition, plus an idempotency-key toggle on tasks.
+### Next: UI cleanup
+- Group the scenario list by topic; keep new settings in component inspectors rather than the global knob list.
 
-### Phase 9: Scheduling and workflows
-- Celery beat: a single scheduler; the duplicate-beat failure.
-- Canvas: chain, group, chord. Chords depend on the backend counter.
-- Revoke and remote control via the pidbox broadcast exchange.
+### Remaining candidates from the original phases 7–9 (not scheduled)
+- Cheap enough, real lessons: RabbitMQ memory alarm blocking publishers (needs a memory estimate, an assumption); an idempotency-key toggle on tasks (app behaviour) as the fix for the duplicate scenarios.
+- Heavy re-engineering: RabbitMQ cluster nodes, leader placement and failover; quorum queues (Celery 5.5+ switches ETA to native delayed delivery on them, so a partial model would mislead); Redis replica and failover; canvas (chain, group, chord) needs parent/child jobs and workflow drawing; in-worker `--autoscale` (overlaps the external autoscaler).
+- Already covered elsewhere: producer replicas and bursts, queue splitting (phase 6), partitions per component, duplicates via partition or heartbeat, the classic redelivery loop.
 
 ### Phase 10: Second stack (Celery + Redis broker)
 - Redis lists as queues, the unacked hash, **visibility timeout** (default 1h), and the ETA > visibility timeout duplicate problem.

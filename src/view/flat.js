@@ -322,7 +322,7 @@ export class FlatView {
 }
 
 function portFor(comp, r) {
-  if (comp.kind === 'producer') return [r.x + r.w, r.y + r.h / 2];
+  if (comp.kind === 'producer' || comp.kind === 'beat') return [r.x + r.w, r.y + r.h / 2];
   return [r.x, r.y + r.h / 2];
 }
 

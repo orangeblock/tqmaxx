@@ -316,4 +316,17 @@ function redis(v, rd, r, sim) {
   }
 }
 
-export const DRAWERS = { producer, worker, downstream, rabbitmq, redis };
+// KEDA + HPA: the queue metric, the replica recommendation and the last decision.
+function autoscaler(v, a, r) {
+  const box = { x: r.x, y: r.y + 8, w: r.w, h: Math.min(r.h - 16, 118) };
+  v.box(box, C.panel, a.stats.killed ? C.warn : C.line);
+  v.text('Autoscaler', box.x + 10, box.y + 18, C.text, 12, 600);
+  v.mono('KEDA + HPA', box.x + box.w - 10, box.y + 18, C.faint, 9, 'right');
+  v.mono(`queue "${a.queue}" ${a.metric}`, box.x + 10, box.y + 38, C.muted, 10);
+  v.mono(a.countUnacked ? 'ready + unacked' : 'ready only (amqp)', box.x + 10, box.y + 52, C.faint, 9);
+  v.mono(`wants ${a.desired} · has ${a.replicas}${a.starting ? ` (+${a.starting} starting)` : ''}`, box.x + 10, box.y + 70, a.desired !== a.replicas ? C.warn : C.muted, 10);
+  v.mono(`max(last ${a.downWindow}s) holds scale-down`, box.x + 10, box.y + 86, C.faint, 9);
+  if (a.stats.killed) v.mono(`SIGKILLed after grace: ${a.stats.killed}`, box.x + 10, box.y + 104, C.bad, 9);
+}
+
+export const DRAWERS = { producer, beat: producer, worker, downstream, rabbitmq, redis, autoscaler };

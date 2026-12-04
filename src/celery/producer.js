@@ -27,8 +27,8 @@ export function taskMessage(job, { id, origin, persistent, retries = 0, eta = nu
 }
 
 export class CeleryProducer extends AmqpClient {
-  constructor(sim, name) {
-    super(sim, 'producer', name);
+  constructor(sim, name, kind = 'producer') {
+    super(sim, kind, name);
     this.publisher = new ProducerPool(this);
     this.stats = this.publisher.stats;
     this.stats.calls = 0;
@@ -73,11 +73,12 @@ export class CeleryProducer extends AmqpClient {
   }
 
   // ref: CEL-ETA, CEL-EXPIRES (countdown and expires are seconds from now)
-  applyAsync() {
+  // Without a task name the app picks one: a report with probability reportShare.
+  applyAsync(task = null, { countdown = this.sim.cfg.countdown, expires = this.sim.cfg.expires } = {}) {
     const engine = this.engine;
     const c = this.sim.cfg;
     const job = engine.newJob(this.name);
-    job.task = c.reportShare > 0 && engine.chance(c.reportShare) ? REPORT : PROCESS;
+    job.task = task ?? (c.reportShare > 0 && engine.chance(c.reportShare) ? REPORT : PROCESS);
     if (job.task === REPORT) job.shape = 'round';
     engine.count('produced');
     this.stats.calls++;
@@ -86,12 +87,12 @@ export class CeleryProducer extends AmqpClient {
     const now = engine.time;
     const message = taskMessage(job, {
       id, origin: this.name, persistent: c.persistent,
-      eta: c.countdown > 0 ? now + c.countdown : null,
-      expires: c.expires > 0 ? now + c.expires : null,
+      eta: countdown > 0 ? now + countdown : null,
+      expires: expires > 0 ? now + expires : null,
       priority: priorityFor(c, job.task),
     });
     const route = routeFor(c, job.task);
-    engine.jobLog(job, `apply_async('${job.task}') id ${id.slice(0, 8)}… → queue '${route.queue}'${c.countdown > 0 ? ` countdown=${c.countdown}` : ''}${c.expires > 0 ? ` expires=${c.expires}` : ''}${message.properties.priority != null ? ` priority=${message.properties.priority}` : ''}`);
+    engine.jobLog(job, `apply_async('${job.task}') id ${id.slice(0, 8)}… → queue '${route.queue}'${countdown > 0 ? ` countdown=${countdown}` : ''}${expires > 0 ? ` expires=${expires}` : ''}${message.properties.priority != null ? ` priority=${message.properties.priority}` : ''}`);
     this.publisher.send(job, message, route, { onReturn: () => this.afterReturn(job) });
     return job;
   }

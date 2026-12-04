@@ -192,7 +192,13 @@ export class UI {
       return;
     }
     if (ref.kind === 'job') {
-      el.innerHTML = `<h3>Message #${ref.job.id}</h3><div class="live"></div>${messageHtml(ref.job)}`;
+      el.innerHTML = `<h3>Message #${ref.job.id}</h3><div class="actions"></div><div class="live"></div>${messageHtml(ref.job)}`;
+      for (const [label, fn] of this.stack.jobActions?.(this.sim, ref.job) ?? []) {
+        const b = document.createElement('button');
+        b.textContent = label;
+        b.onclick = () => { fn(); this.select(ref); };
+        el.querySelector('.actions').appendChild(b);
+      }
       this.refreshInspector();
       return;
     }
