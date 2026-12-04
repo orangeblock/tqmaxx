@@ -11,13 +11,20 @@
     <h1>Task Queue City</h1>
     <div class="transport">
       <button id="play">Pause</button>
-      <button data-speed="0.5">0.5x</button>
-      <button data-speed="1" class="on">1x</button>
-      <button data-speed="2">2x</button>
-      <button data-speed="4">4x</button>
-      <button id="reset">Restart scenario</button>
+      <div class="seg">
+        <button data-speed="0.5">0.5x</button>
+        <button data-speed="1" class="on">1x</button>
+        <button data-speed="2">2x</button>
+        <button data-speed="4">4x</button>
+      </div>
+      <button id="reset" title="Restart the scenario">Restart</button>
+      <span id="clock">0s</span>
     </div>
     <div id="stats"></div>
+    <details id="more-stats">
+      <summary>More</summary>
+      <div class="pop"></div>
+    </details>
   </header>
 
   <aside id="left">
@@ -36,28 +43,35 @@
       <button data-zoom="in" title="Zoom in (or scroll)">+</button>
       <button data-zoom="out" title="Zoom out">-</button>
       <button data-zoom="fit" title="Fit (or double-click)">Fit</button>
-      <span>scroll to zoom · drag to pan</span>
+      <button id="key-toggle" aria-expanded="false">Key</button>
     </div>
-    <div id="legend">
-      <span style="--c:#cbd5e1">ready</span>
-      <span style="--c:#f5b942">unacked</span>
+    <div id="legend" hidden>
+      <h4>Messages</h4>
+      <span style="--c:#cbd5e1">ready in queue</span>
       <span style="--c:#a78bfa">reserved in worker</span>
-      <span style="--c:#38bdf8">ETA held in worker</span>
-      <span style="--c:#4ade80">executing</span>
-      <span style="--c:#e879f9">executed again</span>
+      <span style="--c:#2dd4bf">ETA held in worker</span>
+      <span style="--c:#a3e635">executing</span>
+      <span style="--c:#f472b6">executed again</span>
       <span class="hollow">transient (hollow)</span>
-      <span class="ring">redelivered (ring)</span>
+      <span class="ring">redelivered (amber ring)</span>
       <span class="faded">not yet on disk (faded)</span>
-      <span class="sep">frames:</span>
-      <span style="--c:#4ea1ff">publish</span>
-      <span style="--c:#f5b942">deliver</span>
-      <span style="--c:#4ade80">ack</span>
-      <span style="--c:#ff8a3d">reject</span>
-      <span style="--c:#2dd4bf">confirm</span>
-      <span style="--c:#64748b">heartbeat</span>
-      <span style="--c:#ef4444">close</span>
-      <span style="--c:#f97316">redis cmd</span>
-      <span style="--c:#c084fc">pub/sub message</span>
+      <span class="round">report task (round)</span>
+      <h4>Results in Redis</h4>
+      <span style="--c:#a3e635">STARTED</span>
+      <span style="--c:#2dd4bf">RETRY</span>
+      <span style="--c:#94a3b8">SUCCESS</span>
+      <span style="--c:#fb7185">FAILURE</span>
+      <span style="--c:#5b6779">REVOKED</span>
+      <h4>On the wires</h4>
+      <span class="frame">frame carrying a task</span>
+      <span class="diamond" style="--c:#94a3b8">ack, confirm, protocol</span>
+      <span class="dot">heartbeat</span>
+      <span class="diamond" style="--c:#f5b942">reject / nack</span>
+      <span class="diamond" style="--c:#ef4444">close</span>
+      <h4>Health</h4>
+      <span class="line" style="--c:#f5b942">amber: degraded, nearing heartbeat timeout</span>
+      <span class="line" style="--c:#ef4444">red: down, partitioned, timed out</span>
+      <p>Scroll to zoom, drag to pan, double-click to fit. Click anything, including a connection line, to inspect it.</p>
     </div>
   </main>
 
@@ -65,11 +79,11 @@
   <button id="toggle-right" class="edge-toggle" aria-expanded="true" title="Hide inspector and events">›</button>
 
   <aside id="right">
-    <section>
+    <section id="inspector-pane">
       <h2>Inspector</h2>
       <div id="inspector"></div>
     </section>
-    <section class="grow">
+    <section id="events-pane">
       <h2>Events</h2>
       <div id="log"></div>
     </section>

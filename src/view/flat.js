@@ -1,21 +1,30 @@
 // 2D canvas renderer. Lays out the stack's columns, asks a per-kind drawer to paint
 // each component, then draws connections and the frames travelling on them.
 
-import { DRAWERS } from './drawers.js';
+import { DRAWERS, INNER } from './drawers.js';
+import { heartbeatOf } from '../amqp/client.js';
 
-const W = 1280;
-const H = 720;
-const GUTTER = 70;
+// The logical canvas grows with the container so the diagram fills it at 1:1 text size;
+// below these sizes everything is scaled down instead.
+const MIN_W = 900;
+const MIN_H = 520;
+const GUTTER = 44;
+// Text smaller than this on screen is skipped rather than drawn illegibly.
+const MIN_SCREEN_TEXT = 6.5;
 
 export const C = {
-  bg: '#0f1218', panel: '#161b25', panel2: '#1b2230', line: '#2a3242', text: '#d6dce6',
-  muted: '#8b95a7', faint: '#4b5563', accent: '#7dd3fc', bad: '#ef4444', warn: '#f5b942', good: '#4ade80', dup: '#e879f9',
+  bg: '#0f1218', panel: '#161b25', panel2: '#1b2230', inset: '#11161f', line: '#2a3242', text: '#d6dce6',
+  muted: '#8b95a7', faint: '#6b7588', accent: '#7dd3fc', bad: '#ef4444', warn: '#f5b942', good: '#4ade80',
+  deadFill: '#2a1416', wire: '#5b6779', wireIdle: 'rgba(100,116,139,0.25)', frame: '#e2e8f0', control: '#94a3b8',
 };
 
+// Frames are told apart by shape, not colour: a frame carrying a task is drawn as that task's
+// token, protocol frames as diamonds, heartbeats as dots. Only failures get a colour.
 const FRAME_STYLE = {
-  publish: ['#4ea1ff', 9], deliver: ['#f5b942', 9], ack: ['#4ade80', 7], reject: ['#ff8a3d', 7],
-  confirm: ['#2dd4bf', 6], heartbeat: ['#64748b', 4], close: ['#ef4444', 8], consume: ['#a78bfa', 6], 'confirm.select': ['#a78bfa', 5],
-  cmd: ['#f97316', 7], reply: ['#fdba74', 5], message: ['#c084fc', 7],
+  heartbeat: ['dot', C.wire, 4],
+  reject: ['diamond', C.warn, 8],
+  nack: ['diamond', C.warn, 8],
+  close: ['diamond', C.bad, 9],
 };
 
 export class FlatView {
@@ -30,6 +39,7 @@ export class FlatView {
     this.hits = [];
     this.tokenHits = [];
     this.zoom = 1;
+    this.lastTarget = new WeakMap();
     this.bindPointer();
     new ResizeObserver(() => this.resize()).observe(container);
     this.resize();
@@ -42,17 +52,17 @@ export class FlatView {
     this.canvas.width = w * dpr;
     this.canvas.height = h * dpr;
     this.dpr = dpr;
-    // leave room for the colour legend, which wraps onto more rows in a narrow view
-    const legend = this.container.querySelector('#legend')?.offsetHeight ?? 16;
-    this.fitScale = Math.min(w / W, (h - legend - 14) / H);
+    const avail = h - 12;
+    this.fitScale = Math.min(1, w / MIN_W, avail / MIN_H);
+    this.W = w / this.fitScale;
+    this.H = avail / this.fitScale;
     if (this.zoom === 1) this.fit();
   }
 
   fit() {
-    const w = this.container.clientWidth;
     this.zoom = 1;
     this.scale = this.fitScale;
-    this.tx = (w - W * this.scale) / 2;
+    this.tx = 0;
     this.ty = 6;
   }
 
@@ -123,13 +133,18 @@ export class FlatView {
     g.setTransform(this.dpr * this.scale, 0, 0, this.dpr * this.scale, this.dpr * this.tx, this.dpr * this.ty);
     this.hits = [];
     this.tokenHits = [];
+    this.connHits = [];
     this.ports = new Map();
+    this.inner = new Map();
 
     const rects = this.layout(sim);
     this.rects = rects;
     // connections underneath components
     const conns = sim.network.connections;
-    for (const [comp, r] of rects) this.ports.set(comp.id, portFor(comp, r));
+    for (const [comp, r] of rects) {
+      this.ports.set(comp.id, portFor(comp, r));
+      if (INNER[comp.kind]) this.inner.set(comp.id, INNER[comp.kind](comp, r));
+    }
     for (const conn of conns) this.drawConnection(conn, rects);
     for (const [comp, r] of rects) {
       // parent first so hits registered by the drawer (queue, pool process...) win
@@ -141,6 +156,7 @@ export class FlatView {
 
   layout(sim) {
     const cols = sim.stack.layout(sim);
+    const W = this.W, H = this.H;
     const usable = W - GUTTER * (cols.length - 1) - 20;
     const rects = new Map();
     let x = 10;
@@ -149,8 +165,8 @@ export class FlatView {
       const n = col.items.length;
       const gap = 14;
       const free = H - 20 - gap * (n - 1);
-      // split: fixed shares of the column height; otherwise equal rows of at most 150
-      const hs = col.items.map((_, i) => (col.split ? free * col.split[i] : Math.min(150, free / Math.max(n, 1))));
+      // split: fixed shares of the column height; otherwise equal rows of at most 170
+      const hs = col.items.map((_, i) => (col.split ? free * col.split[i] : Math.min(170, free / Math.max(n, 1))));
       const total = hs.reduce((a, b) => a + b, 0) + (n - 1) * gap;
       let y = (H - total) / 2;
       col.items.forEach((item, i) => {
@@ -162,32 +178,63 @@ export class FlatView {
     return rects;
   }
 
-  // Where a connection meets the broker: left edge for producers, right edge for consumers,
-  // at the client's height so lines stay mostly horizontal.
-  brokerPort(conn, rects) {
+  // Where a connection meets its server. On a node with an inner layout (RabbitMQ), a
+  // publisher's line ends at the exchange it publishes to and a consumer's at the queue it
+  // consumes from; a frame naming an exchange or queue travels to that one.
+  serverPort(conn, rects, frame = null) {
     const b = rects.get(conn.server);
     const client = this.ports.get(conn.client.id);
     if (!b || !client) return null;
     const left = client[0] < b.x;
-    const y = Math.max(b.y + 50, Math.min(b.y + b.h - 20, client[1]));
+    const inner = this.inner.get(conn.server.id);
+    const t = inner && this.innerTarget(inner, conn, frame, left);
+    if (t) return [left ? t.x : t.x + t.w, t.y + Math.min(t.h / 2, 19)];
+    const y = Math.max(b.y + 30, Math.min(b.y + b.h - 20, client[1]));
     return [left ? b.x : b.x + b.w, y];
   }
 
-  endpoints(conn, rects) {
+  innerTarget(inner, conn, frame, left) {
+    const byName = (name) => (left ? inner.exchanges.get(name) ?? inner.queues.get(name) : inner.queues.get(name));
+    let t = null;
+    if (frame?.type === 'publish') t = byName(frame.exchange || frame.routingKey);
+    else if (frame?.type === 'deliver') t = inner.queues.get(frame.queue);
+    if (t) {
+      this.lastTarget.set(conn, t);
+      return t;
+    }
+    const own = conn.client.queues?.[0] ?? conn.client.queue;
+    return (own && inner.queues.get(own)) ?? this.lastTarget.get(conn)
+      ?? (left ? inner.exchanges.values().next().value : null) ?? inner.queues.values().next().value;
+  }
+
+  endpoints(conn, rects, frame = null) {
     const c = this.ports.get(conn.client.id);
-    const s = this.brokerPort(conn, rects);
+    const s = this.serverPort(conn, rects, frame);
     return c && s ? { client: c, server: s } : null;
   }
 
+  // Line style: red dashed = partitioned, amber dashed = one side closed, faint = closed;
+  // a silent connection turns amber then red as it nears its heartbeat timeout.
   drawConnection(conn, rects) {
     const ends = this.endpoints(conn, rects);
     if (!ends) return;
     const half = conn.open.client !== conn.open.server;
-    let color = 'rgba(100,116,139,0.5)', dash = null;
+    let color = C.wire, dash = null, width = 1.5;
     if (conn.partitioned) { color = C.bad; dash = [6, 5]; }
     else if (half) { color = C.warn; dash = [3, 4]; }
-    else if (conn.dead) { color = 'rgba(100,116,139,0.2)'; dash = [2, 4]; }
-    this.curve(ends.client, ends.server, color, 1.5, dash);
+    else if (conn.dead) { color = C.wireIdle; dash = [2, 4]; }
+    else {
+      const hb = conn.server.kind === 'rabbitmq' && conn.open.server ? heartbeatOf(conn, this.sim.cfg) : 0;
+      const frac = hb ? (this.sim.time - conn.lastHeard.server) / hb : 0;
+      if (frac > 0.75) color = C.bad;
+      else if (frac > 0.5) color = C.warn;
+    }
+    const id = `conn:${conn.id}`;
+    if (this.selected?.id === id) { color = C.accent; width = 2.5; }
+    this.curve(ends.client, ends.server, color, width, dash);
+    const pts = [];
+    for (let i = 0; i <= 16; i++) pts.push(bez(ends.client, ends.server, i / 16));
+    this.connHits.push({ pts, ref: { kind: 'connection', id, conn: conn.id } });
     if (conn.partitioned) {
       const [mx, my] = bez(ends.client, ends.server, 0.5);
       const g = this.g;
@@ -201,15 +248,18 @@ export class FlatView {
   }
 
   drawFrames(conn, rects) {
-    const ends = this.endpoints(conn, rects);
-    if (!ends) return;
     conn.frames.forEach((f, i) => {
+      const ends = this.endpoints(conn, rects, f.frame);
+      if (!ends) return;
       const from = ends[f.from], to = ends[conn.peer(f.from)];
-      const [color, size] = FRAME_STYLE[f.frame.type] ?? ['#ffffff', 6];
       // stalled frames pile up at the sender
       const t = conn.partitioned || conn.hostGone ? Math.min(0.12, i * 0.01) : Math.min(1, f.t);
       const [x, y] = bez(from, to, t);
-      this.token(x, y, size, color, f.frame.msg?.job ?? null);
+      const job = f.frame.msg?.job ?? null;
+      const style = FRAME_STYLE[f.frame.type];
+      if (style) this.token(x, y, style[2], style[1], null, { shape: style[0] });
+      else if (job) this.token(x, y, 9, C.frame, job);
+      else this.token(x, y, 7, C.control, null, { shape: 'diamond' });
     });
   }
 
@@ -239,29 +289,50 @@ export class FlatView {
     g.stroke();
   }
 
-  text(s, x, y, color = C.text, size = 12, weight = 400, align = 'left') {
+  // maxW (optional) cuts the string with an ellipsis so it stays inside its box; a string
+  // with no room for even one character is not drawn.
+  text(s, x, y, color = C.text, size = 12, weight = 400, align = 'left', maxW = Infinity) {
+    this.draw(s, x, y, color, size, align, maxW, `${weight} ${size}px ui-sans-serif, system-ui, -apple-system, sans-serif`);
+  }
+
+  mono(s, x, y, color = C.muted, size = 11, align = 'left', maxW = Infinity) {
+    this.draw(s, x, y, color, size, align, maxW, `${size}px ui-monospace, monospace`);
+  }
+
+  measure(s, size, { weight = 400, mono = false } = {}) {
+    this.g.font = mono ? `${size}px ui-monospace, monospace` : `${weight} ${size}px ui-sans-serif, system-ui, -apple-system, sans-serif`;
+    return this.g.measureText(s).width;
+  }
+
+  draw(s, x, y, color, size, align, maxW, font) {
+    if (size * this.scale < MIN_SCREEN_TEXT) return;
     const g = this.g;
-    g.font = `${weight} ${size}px ui-sans-serif, system-ui, -apple-system, sans-serif`;
+    g.font = font;
+    s = String(s);
+    if (g.measureText(s).width > maxW) {
+      let n = s.length - 1;
+      while (n > 0 && g.measureText(`${s.slice(0, n)}…`).width > maxW) n--;
+      if (n === 0) return;
+      s = `${s.slice(0, n).trimEnd()}…`;
+    }
     g.fillStyle = color;
     g.textAlign = align;
     g.fillText(s, x, y);
   }
 
-  mono(s, x, y, color = C.muted, size = 11, align = 'left') {
+  // A job with shape 'round' is drawn as a circle (a second task type). Frames without a
+  // job use shape 'diamond' or 'dot'.
+  token(x, y, size, color, job, { hollow = false, ring = null, alpha = 1, shape = null } = {}) {
     const g = this.g;
-    g.font = `${size}px ui-monospace, monospace`;
-    g.fillStyle = color;
-    g.textAlign = align;
-    g.fillText(s, x, y);
-  }
-
-  // A job with shape 'round' is drawn as a circle (a second task type).
-  token(x, y, size, color, job, { hollow = false, ring = null, alpha = 1 } = {}) {
-    const g = this.g;
-    const radius = job?.shape === 'round' ? size / 2 : 2;
+    const radius = job?.shape === 'round' || shape === 'dot' ? size / 2 : 2;
     g.globalAlpha = alpha;
     g.beginPath();
-    g.roundRect(x - size / 2, y - size / 2, size, size, radius);
+    if (shape === 'diamond') {
+      const h = size * 0.65;
+      g.moveTo(x, y - h); g.lineTo(x + h, y); g.lineTo(x, y + h); g.lineTo(x - h, y); g.closePath();
+    } else {
+      g.roundRect(x - size / 2, y - size / 2, size, size, radius);
+    }
     if (hollow) {
       g.strokeStyle = color;
       g.lineWidth = 1.5;
@@ -283,7 +354,7 @@ export class FlatView {
 
   bar(x, y, w, frac, color, h = 3) {
     const g = this.g;
-    g.fillStyle = '#262d3a';
+    g.fillStyle = C.line;
     g.fillRect(x, y, w, h);
     g.fillStyle = color;
     g.fillRect(x, y, w * Math.max(0, Math.min(1, frac)), h);
@@ -308,6 +379,12 @@ export class FlatView {
       const t = this.tokenHits[i];
       if (Math.abs(x - t.x) <= t.r / 2 + 2 && Math.abs(y - t.y) <= t.r / 2 + 2) return this.select({ kind: 'job', job: t.job });
     }
+    const near = 5 / this.scale;
+    for (const { pts, ref } of this.connHits) {
+      for (let i = 1; i < pts.length; i++) {
+        if (segDist(x, y, pts[i - 1], pts[i]) <= near) return this.select(ref);
+      }
+    }
     for (let i = this.hits.length - 1; i >= 0; i--) {
       const { r, ref } = this.hits[i];
       if (x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h) return this.select(ref);
@@ -324,6 +401,12 @@ export class FlatView {
 function portFor(comp, r) {
   if (comp.kind === 'producer' || comp.kind === 'beat') return [r.x + r.w, r.y + r.h / 2];
   return [r.x, r.y + r.h / 2];
+}
+
+function segDist(x, y, [ax, ay], [bx, by]) {
+  const dx = bx - ax, dy = by - ay;
+  const t = Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy || 1)));
+  return Math.hypot(x - ax - t * dx, y - ay - t * dy);
 }
 
 export function bez(a, b, t) {

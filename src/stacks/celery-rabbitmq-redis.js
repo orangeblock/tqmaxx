@@ -697,6 +697,40 @@ const mean = (xs) => {
 };
 const connById = (sim, id) => sim.network.connections.find((c) => c.id === id);
 
+// Unacked deliveries grouped by the consuming channel holding them, against its prefetch limit.
+function brokerUnacked(b, queues) {
+  const conns = [...b.conns].filter((c) => c.client.kind !== 'publisher' && c.client.kind !== 'producer');
+  return {
+    title: 'Unacked deliveries by channel',
+    head: ['Channel', 'Held / prefetch limit'],
+    rows: conns.map((conn) => {
+      // the channel's limit is the sum over its consumers, one per queue (ref: A27)
+      const mine = queues.flatMap((q) => q.consumers.filter((c) => c.conn === conn));
+      const limit = mine.length ? (mine.some((c) => !c.prefetch) ? '∞' : mine.reduce((a, c) => a + c.prefetch, 0)) : '-';
+      return [conn.client.name, `${conn.chan.unacked.size} / ${limit}`];
+    }),
+    conns: conns.map((c) => c.id),
+  };
+}
+
+// Each connection as the broker sees it: time since its last frame against the heartbeat timeout.
+function brokerConnections(sim, b) {
+  const conns = [...b.conns];
+  return {
+    title: 'Connections (broker view)',
+    head: ['Connection', 'Silent / heartbeat timeout'],
+    rows: conns.map((conn) => {
+      const silent = sim.time - conn.lastHeard.server;
+      const hb = heartbeatOf(conn, sim.cfg);
+      const frac = hb ? silent / hb : 0;
+      const cls = frac > 0.75 ? 'bad' : frac > 0.5 ? 'warn' : '';
+      const bar = hb ? `<span class="meter ${cls}"><i style="width:${Math.min(100, frac * 100).toFixed(0)}%"></i></span>` : '';
+      return [conn.label ?? conn.client.name, `${bar}${silent.toFixed(1)}s${hb ? ` / ${hb}s` : ''}`];
+    }),
+    conns: conns.map((c) => c.id),
+  };
+}
+
 // Inspectors receive (sim, ref) and resolve what they show, so sub-parts work the same way.
 const inspect = {
   rabbitmq: (sim) => {
@@ -704,7 +738,7 @@ const inspect = {
     const qs = [...b.queues.values()];
     return {
       title: `RabbitMQ ${b.name}`,
-      explain: 'The broker node. Click an exchange, a queue or a connection row inside it for details. Queues and exchanges are declared by Celery on first use; the dead-letter exchange "dlx" and queue "dead-letters" were set up by an operator.',
+      explain: 'The broker node. Click an exchange, a queue or a connection line for details. Queues and exchanges are declared by Celery on first use; the dead-letter exchange "dlx" and queue "dead-letters" were set up by an operator.',
       refs: ['RMQ-DURABILITY', 'RMQ-NODE-CRASH-CLOSES', 'RMQ-CONFIRM-WHEN', 'RMQ-CONSUMER-TIMEOUT', 'RMQ-POLICY', 'A4', 'A29'],
       rows: [
         ['Status', b.up ? 'running' : '<b class="bad">DOWN</b>'],
@@ -717,7 +751,8 @@ const inspect = {
         ['Connections', b.conns.size],
         ['Awaiting disk flush', b.pendingFlush.length],
       ],
-      actions: [['Crash node', () => b.crash()], ['Start node', () => b.start()]],
+      tables: [brokerUnacked(b, qs), brokerConnections(sim, b)],
+      actions: [['Start node', () => b.start(), 'Lifecycle'], ['Crash node', () => b.crash(), 'Faults']],
       settings: [...brokerSettings, ...queueSettings],
     };
   },
@@ -741,7 +776,7 @@ const inspect = {
         ['Commands / published / expired', `${r.stats.commands} / ${r.stats.published} / ${r.stats.expired}`],
       ],
       jobs: keys.slice(-20).map((e) => e.value.job),
-      actions: [['Crash', () => r.crash()], ['Start', () => r.start()], [toggle(r.partitioned, 'Heal partition', 'Partition'), () => r.setPartitioned(!r.partitioned)]],
+      actions: [['Start', () => r.start(), 'Lifecycle'], ['Crash', () => r.crash(), 'Faults'], [toggle(r.partitioned, 'Heal partition', 'Partition'), () => r.setPartitioned(!r.partitioned), 'Faults']],
       settings: [...resultSettings, ...redisSettings],
     };
   },
@@ -843,7 +878,7 @@ const inspect = {
         ['get(): result / raised / TimeoutError / backend error / None', `${p.results.stats.ok} / ${p.results.stats.raised} / ${p.results.stats.timeouts} / ${p.results.stats.errors} / ${p.results.stats.none}`],
       ],
       jobs: [...pending.map((e) => e.call.job), ...p.waiting.map((c) => c.job), ...[...p.results.waiting.values()].map((w) => w.job)],
-      actions: [['Kill process', () => p.kill()], ['Host lost', () => p.crashHost()], [toggle(p.partitioned, 'Heal partition', 'Partition'), () => p.setPartitioned(!p.partitioned)]],
+      actions: [['Kill process', () => p.kill(), 'Faults'], ['Host lost', () => p.crashHost(), 'Faults'], [toggle(p.partitioned, 'Heal partition', 'Partition'), () => p.setPartitioned(!p.partitioned), 'Faults']],
       settings: instanceSettings(sim, producerSettings, p),
     };
   },
@@ -874,16 +909,16 @@ const inspect = {
       ],
       settings: instanceSettings(sim, [...workerSettings, ...taskCodeSettings], wk),
       actions: [
-        ['Restart all workers (apply settings)', () => sim.rollingRestart()],
         ...[DEFAULT_QUEUE, REPORTS_QUEUE].map((q) => wk.queues.includes(q)
-          ? [`cancel_consumer ${q}`, () => wk.cancelConsumer(q)]
-          : [`add_consumer ${q}`, () => wk.addConsumer(q)]),
-        ['Restart in place', () => wk.warmShutdown({ restart: true })],
-        ['Warm shutdown (TERM)', () => wk.warmShutdown()],
-        ['Cold shutdown (QUIT)', () => wk.coldShutdown()],
-        ['kill -9', () => wk.kill()],
-        ['Host lost', () => wk.crashHost()],
-        [toggle(wk.partitioned, 'Heal partition', 'Partition'), () => wk.setPartitioned(!wk.partitioned)],
+          ? [`cancel_consumer ${q}`, () => wk.cancelConsumer(q), 'Consumers']
+          : [`add_consumer ${q}`, () => wk.addConsumer(q), 'Consumers']),
+        ['Restart all workers (apply settings)', () => sim.rollingRestart(), 'Lifecycle'],
+        ['Restart in place', () => wk.warmShutdown({ restart: true }), 'Lifecycle'],
+        ['Warm shutdown (TERM)', () => wk.warmShutdown(), 'Lifecycle'],
+        ['Cold shutdown (QUIT)', () => wk.coldShutdown(), 'Lifecycle'],
+        ['kill -9', () => wk.kill(), 'Faults'],
+        ['Host lost', () => wk.crashHost(), 'Faults'],
+        [toggle(wk.partitioned, 'Heal partition', 'Partition'), () => wk.setPartitioned(!wk.partitioned), 'Faults'],
       ],
     };
   },
@@ -904,7 +939,7 @@ const inspect = {
         ['Tasks done', `${ch.done}${wk.cfg.maxTasksPerChild ? ` / ${wk.cfg.maxTasksPerChild}` : ''}`],
       ],
       jobs: t ? [t.req.msg.job] : [],
-      actions: [['SIGKILL (like OOM)', () => wk.killChild(ch.pid)]],
+      actions: [['SIGKILL (like OOM)', () => wk.killChild(ch.pid), 'Faults']],
     };
   },
   reserved: (sim, ref) => {
@@ -943,9 +978,9 @@ const inspect = {
       ],
       settings: instanceSettings(sim, beatSettings, b),
       actions: [
-        ['Start another beat', () => sim.addBeat()],
-        ['Kill process', () => b.kill()],
-        [toggle(b.partitioned, 'Heal partition', 'Partition'), () => b.setPartitioned(!b.partitioned)],
+        ['Start another beat', () => sim.addBeat(), 'Faults'],
+        ['Kill process', () => b.kill(), 'Faults'],
+        [toggle(b.partitioned, 'Heal partition', 'Partition'), () => b.setPartitioned(!b.partitioned), 'Faults'],
       ],
     };
   },
@@ -973,9 +1008,9 @@ const inspect = {
     rows: [['Active calls', sim.downstream.active], ['Latency', `${sim.cfg.downstreamLatency.toFixed(1)}s`], ['Error rate', `${Math.round(sim.cfg.downstreamErrorRate * 100)}%`]],
     settings: downstreamSettings,
     actions: [
-      ['Outage (90% errors)', () => { sim.cfg.downstreamErrorRate = 0.9; sim.engine.log('error', 'Downstream outage'); }],
-      ['Slow (+3s)', () => { sim.cfg.downstreamLatency += 3; sim.engine.log('warn', 'Downstream slowed'); }],
-      ['Heal', () => { sim.cfg.downstreamErrorRate = 0; sim.cfg.downstreamLatency = defaults.downstreamLatency; sim.engine.log('info', 'Downstream healthy'); }],
+      ['Heal', () => { sim.cfg.downstreamErrorRate = 0; sim.cfg.downstreamLatency = defaults.downstreamLatency; sim.engine.log('info', 'Downstream healthy'); }, 'Lifecycle'],
+      ['Outage (90% errors)', () => { sim.cfg.downstreamErrorRate = 0.9; sim.engine.log('error', 'Downstream outage'); }, 'Faults'],
+      ['Slow (+3s)', () => { sim.cfg.downstreamLatency += 3; sim.engine.log('warn', 'Downstream slowed'); }, 'Faults'],
     ],
   }),
 };
@@ -1008,10 +1043,10 @@ export const stack = {
     return taskId(job) ? [['AsyncResult.revoke()', () => sim.revoke([job])]] : [];
   },
   layout: (sim) => [
-    { w: 0.14, items: [...sim.producers, ...sim.beats] },
-    { w: 0.4, items: [sim.broker, sim.redis], split: [0.7, 0.3] },
+    { w: 0.16, items: [...sim.producers, ...sim.beats] },
+    { w: 0.37, items: [sim.broker, sim.redis], split: [0.6, 0.4] },
     { w: 0.3, items: sim.workers },
-    { w: 0.16, items: [sim.autoscaler, sim.downstream].filter(Boolean) },
+    { w: 0.17, items: [sim.autoscaler, sim.downstream].filter(Boolean) },
   ],
   sample(sim, now, last) {
     return {
@@ -1038,31 +1073,36 @@ export const stack = {
     };
   },
   charts: [
-    { title: 'Messages', lines: [['ready', '#cbd5e1', 'ready'], ['unacked', '#f5b942', 'unacked'], ['reserved', '#a78bfa', 'reserved in workers'], ['scheduled', '#38bdf8', 'ETA held in workers'], ['getWaiting', '#c084fc', 'requests in get()'], ['dlq', '#ef4444', 'in dead-letters']] },
-    { title: 'Per second', lines: [['published', '#4ea1ff', 'published'], ['completed', '#2dd4bf', 'success'], ['failed', '#fb7185', 'failure'], ['requeued', '#ff8a3d', 'requeued'], ['retried', '#38bdf8', 'retried'], ['revoked', '#94a3b8', 'revoked'], ['lost', '#ef4444', 'lost + failed publish'], ['resultLost', '#f97316', 'result lost'], ['getTimeout', '#c084fc', 'get() errors'], ['deadLettered', '#b91c1c', 'dead-lettered'], ['expired', '#a16207', 'expired (TTL)'], ['dropped', '#9a3412', 'dropped (max length)'], ['refused', '#be185d', 'refused (reject-publish)'], ['discarded', '#7f1d1d', 'discarded (no DLX)']] },
+    // [key, colour, label, dashed]; series that stay at zero are not drawn or listed
+    { title: 'Messages', lines: [['ready', '#cbd5e1', 'ready'], ['unacked', '#60a5fa', 'unacked'], ['reserved', '#a78bfa', 'reserved in workers'], ['scheduled', '#2dd4bf', 'ETA held in workers'], ['getWaiting', '#94a3b8', 'requests in get()', true], ['dlq', '#fb7185', 'in dead-letters']] },
+    { title: 'Per second', lines: [['published', '#cbd5e1', 'published'], ['completed', '#4ade80', 'success'], ['failed', '#fb7185', 'failure'], ['requeued', '#f5b942', 'requeued'], ['retried', '#2dd4bf', 'retried'], ['revoked', '#94a3b8', 'revoked', true], ['lost', '#ef4444', 'lost + failed publish'], ['resultLost', '#f5b942', 'result lost', true], ['getTimeout', '#f472b6', 'get() errors'], ['deadLettered', '#a78bfa', 'dead-lettered'], ['expired', '#60a5fa', 'expired (TTL)', true], ['dropped', '#a78bfa', 'dropped (max length)', true], ['refused', '#f472b6', 'refused (reject-publish)', true], ['discarded', '#ef4444', 'discarded (no DLX)', true]] },
   ],
+  // Tier 'core' is always in the top bar: the numbers an operator of a real Celery + RabbitMQ
+  // cluster watches (queue depth, unacked, success and failure, latency). Tier 'alert' joins
+  // it when non-zero: ground truth the sim knows but a real cluster cannot see directly.
+  // Everything else is under "More".
   headline(sim) {
     const c = sim.engine.counts;
     const lat = sim.latencies.slice(-30);
     const avg = lat.length ? lat.reduce((a, b) => a + b, 0) / lat.length : 0;
+    const failures = (c.failed || 0) + (c.workerLost || 0);
     return [
-      ['sim time', `${sim.time.toFixed(0)}s`],
+      ['ready', sim.broker.up ? sim.broker.totalReady : '-', '', 'core'],
+      ['unacked', sim.broker.totalUnacked, '', 'core'],
+      ['success', c.completed || 0, 'good', 'core'],
+      ['failure', failures, failures ? 'warn' : '', 'core'],
+      ['latency', `${avg.toFixed(1)}s`, '', 'core'],
+      ['lost', c.lost || 0, 'bad', 'alert'],
+      ['duplicates', c.duplicates || 0, 'dup', 'alert'],
+      ['apply_async errors', c.publishFailed || 0, 'bad', 'alert'],
+      ['results lost', c.resultLost || 0, 'bad', 'alert'],
+      ['dead-lettered', c.deadLettered || 0, 'bad', 'alert'],
       ['produced', c.produced || 0],
-      ['success', c.completed || 0, 'good'],
-      ['failure', (c.failed || 0) + (c.workerLost || 0), c.failed || c.workerLost ? 'warn' : ''],
-      ['ready', sim.broker.up ? sim.broker.totalReady : '-'],
-      ['unacked', sim.broker.totalUnacked],
       ['requeued', c.requeued || 0, c.requeued ? 'warn' : ''],
       ['retried', c.retried || 0, c.retried ? 'warn' : ''],
       ['revoked', c.revoked || 0, c.revoked ? 'warn' : ''],
-      ['apply_async errors', c.publishFailed || 0, c.publishFailed ? 'bad' : ''],
-      ['lost', c.lost || 0, c.lost ? 'bad' : ''],
-      ['duplicates', c.duplicates || 0, c.duplicates ? 'dup' : ''],
       ['result keys', sim.redis.up ? sim.redis.keyCount : '-'],
       ['in get()', sim.producers.reduce((a, x) => a + x.results.waiting.size, 0)],
-      ['results lost', c.resultLost || 0, c.resultLost ? 'bad' : ''],
-      ['dead-lettered', c.deadLettered || 0, c.deadLettered ? 'bad' : ''],
-      ['latency', `${avg.toFixed(1)}s`],
       ...(sim.latencyByTask[REPORT].length ? [['quick / report latency', `${mean(sim.latencyByTask[PROCESS]).toFixed(1)}s / ${mean(sim.latencyByTask[REPORT]).toFixed(1)}s`]] : []),
     ];
   },

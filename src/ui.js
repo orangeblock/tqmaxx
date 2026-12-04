@@ -55,6 +55,13 @@ export class UI {
         btn.setAttribute('aria-expanded', shown);
       };
     }
+    const key = $('#key-toggle');
+    key.onclick = () => {
+      const legend = $('#legend');
+      legend.hidden = !legend.hidden;
+      key.classList.toggle('on', !legend.hidden);
+      key.setAttribute('aria-expanded', !legend.hidden);
+    };
     document.addEventListener('keydown', (e) => {
       if (e.code === 'Space' && e.target === document.body) { e.preventDefault(); this.app.togglePause(); }
     });
@@ -68,10 +75,10 @@ export class UI {
       const el = document.createElement('div');
       el.className = 'chart';
       el.innerHTML = `<div class="chart-legend"><span>${esc(ch.title)}</span>${ch.lines
-        .map(([key, color, name]) => `<button class="series" data-key="${key}" style="--c:${color}" title="Show only selected series">${esc(name)}</button>`)
+        .map(([key, color, name, dashed]) => `<button class="series${dashed ? ' dashed' : ''}" data-key="${key}" style="--c:${color}" title="Show only selected series" hidden>${esc(name)}</button>`)
         .join('')}</div><div class="chart-plot"><canvas></canvas></div>`;
       root.appendChild(el);
-      const chart = { def: ch, canvas: el.querySelector('canvas'), sel: new Set() };
+      const chart = { def: ch, canvas: el.querySelector('canvas'), sel: new Set(), buttons: [...el.querySelectorAll('.series')] };
       const legend = el.querySelector('.chart-legend');
       // a vertical mouse wheel scrolls the legend sideways
       legend.addEventListener('wheel', (e) => {
@@ -95,8 +102,15 @@ export class UI {
     });
   }
 
+  // Only series that have been non-zero in this run are listed and drawn.
   drawCharts() {
-    for (const c of this.charts) drawChart(c.canvas, this.sim.series, c.def.lines, c.sel);
+    const series = this.sim.series;
+    for (const c of this.charts) {
+      const active = c.def.lines.filter(([k]) => c.sel.has(k) || series.some((p) => p[k]));
+      const keys = new Set(active.map(([k]) => k));
+      for (const b of c.buttons) b.hidden = !keys.has(b.dataset.key);
+      drawChart(c.canvas, series, active, c.sel);
+    }
   }
 
   stackLoaded() {
@@ -114,6 +128,7 @@ export class UI {
     $('#watch').innerHTML = `<p>${esc(sc.watch)}</p>${refLinks(sc.refs)}`;
     $('#log').innerHTML = '';
     this.syncKnobs();
+    this.app.view.selected = null;
     this.select(null);
   }
 
@@ -191,26 +206,23 @@ export class UI {
     this.inspectorInputs = [];
     if (ref.kind === 'job') {
       el.innerHTML = `<h3>Message #${ref.job.id}</h3><div class="actions"></div><div class="live"></div>${messageHtml(ref.job)}`;
-      for (const [label, fn] of this.stack.jobActions?.(this.sim, ref.job) ?? []) {
-        const b = document.createElement('button');
-        b.textContent = label;
-        b.onclick = () => { fn(); this.select(ref); };
-        el.querySelector('.actions').appendChild(b);
-      }
+      this.renderActions(el.querySelector('.actions'), this.stack.jobActions?.(this.sim, ref.job), ref);
       this.refreshInspector();
       return;
     }
     const info = this.stack.inspect[ref.kind](this.sim, ref);
     if (!info) return this.select(null);
-    el.innerHTML = `<h3>${esc(info.title)}</h3><p class="explain">${esc(info.explain)}</p>${refLinks(info.refs)}
+    el.innerHTML = `<h3>${esc(info.title)}</h3><p class="explain clamp">${esc(info.explain)}</p>
+      <button class="link more" hidden>Read more</button>${refLinks(info.refs)}
       <div class="actions"></div><div class="knobs"></div><div class="live"></div>`;
-    const act = el.querySelector('.actions');
-    for (const [label, fn] of info.actions || []) {
-      const b = document.createElement('button');
-      b.textContent = label;
-      b.onclick = () => { fn(); this.select(ref); };
-      act.appendChild(b);
-    }
+    const explain = el.querySelector('.explain');
+    const more = el.querySelector('.more');
+    more.hidden = explain.scrollHeight <= explain.clientHeight + 1;
+    more.onclick = () => {
+      const open = explain.classList.toggle('clamp');
+      more.textContent = open ? 'Read more' : 'Show less';
+    };
+    this.renderActions(el.querySelector('.actions'), info.actions, ref);
     // Settings come in groups ({ group } entries), each a collapsible section that stays open
     // or closed across selections.
     this.inspectorInputs = [];
@@ -237,6 +249,29 @@ export class UI {
     this.refreshInspector();
   }
 
+  // Actions are [label, fn, group]. Groups are shown in order of first use; 'Faults' inject
+  // failures and are styled apart from the rest.
+  renderActions(root, actions = [], ref) {
+    const groups = new Map();
+    for (const [label, fn, group = ''] of actions) {
+      if (!groups.has(group)) groups.set(group, []);
+      groups.get(group).push([label, fn]);
+    }
+    const named = groups.size > 1 || !groups.has('');
+    for (const [group, list] of groups) {
+      const box = document.createElement('div');
+      box.className = `group${group === 'Faults' ? ' faults' : ''}`;
+      if (named && group) box.innerHTML = `<h5>${esc(group)}</h5>`;
+      for (const [label, fn] of list) {
+        const b = document.createElement('button');
+        b.textContent = label;
+        b.onclick = () => { fn(); this.select(ref); };
+        box.appendChild(b);
+      }
+      root.appendChild(box);
+    }
+  }
+
   refreshInspector() {
     const ref = this.selection;
     const live = document.querySelector('#inspector .live');
@@ -257,6 +292,12 @@ export class UI {
       const info = this.stack.inspect[ref.kind](this.sim, ref);
       if (!info) { live.innerHTML = '<p class="muted">This component has exited.</p>'; return; }
       html = kv(info.rows);
+      for (const t of info.tables ?? []) {
+        html += `<h4>${esc(t.title)}</h4>`;
+        html += t.rows.length
+          ? `<table class="grid"><tr>${t.head.map((h) => `<th>${esc(h)}</th>`).join('')}</tr>${t.rows.map((r, i) => `<tr data-conn="${t.conns?.[i] ?? ''}">${r.map((c) => `<td>${c}</td>`).join('')}</tr>`).join('')}</table>`
+          : '<p class="muted">none</p>';
+      }
       if (info.jobs?.length) {
         html += '<h4>Holding</h4>' + info.jobs.slice(0, 20).map((j) => `<a data-job="${j.id}">#${j.id}</a>`).join(' ');
         this.jobLinks = new Map(info.jobs.map((j) => [j.id, j]));
@@ -265,6 +306,9 @@ export class UI {
     live.innerHTML = html;
     live.querySelectorAll('a[data-job]').forEach((a) => {
       a.onclick = () => this.app.view.select({ kind: 'job', job: this.jobLinks.get(Number(a.dataset.job)) });
+    });
+    live.querySelectorAll('tr[data-conn]:not([data-conn=""])').forEach((tr) => {
+      tr.onclick = () => this.app.view.select({ kind: 'connection', id: `conn:${tr.dataset.conn}`, conn: Number(tr.dataset.conn) });
     });
   }
 
@@ -279,9 +323,14 @@ export class UI {
     while (el.childElementCount > 150) el.lastChild.remove();
   }
 
+  // Core stats and non-zero alerts in the top bar, the rest in the "More" popover.
   refresh() {
-    $('#stats').innerHTML = this.stack.headline(this.sim)
-      .map(([k, v, cls = '']) => `<div class="stat ${cls}"><b>${v}</b><span>${k}</span></div>`).join('');
+    const rows = this.stack.headline(this.sim);
+    const top = rows.filter(([, v, , tier]) => tier === 'core' || (tier === 'alert' && v));
+    const rest = rows.filter((r) => !top.includes(r));
+    $('#stats').innerHTML = top.map(([k, v, cls = '']) => `<div class="stat ${cls}"><b>${v}</b><span>${k}</span></div>`).join('');
+    $('#more-stats .pop').innerHTML = `<table>${rest.map(([k, v]) => `<tr><td>${esc(k)}</td><td>${v}</td></tr>`).join('')}</table>`;
+    $('#clock').textContent = `${this.sim.time.toFixed(0)}s`;
     this.syncKnobs();
     this.refreshInspector();
     this.drawCharts();
@@ -316,7 +365,7 @@ function drawChart(canvas, series, lines, sel) {
   const max = Math.max(4, ...series.flatMap((p) => shown.map(([k]) => p[k])));
   g.font = '10px ui-monospace, monospace';
   g.fillStyle = '#8b95a7';
-  g.strokeStyle = '#262c38';
+  g.strokeStyle = '#2a3242';
   g.beginPath();
   for (const f of [0, 0.5, 1]) {
     const y = pad.t + (H - pad.t - pad.b) * (1 - f);
@@ -329,11 +378,13 @@ function drawChart(canvas, series, lines, sel) {
   const t0 = series[0].t, t1 = series.at(-1).t;
   const x = (t) => pad.l + ((t - t0) / Math.max(1, t1 - t0)) * (W - pad.l - pad.r);
   const y = (v) => pad.t + (H - pad.t - pad.b) * (1 - v / max);
-  for (const [k, color] of shown) {
+  for (const [k, color, , dashed] of shown) {
     g.strokeStyle = color;
     g.lineWidth = 1.5;
+    g.setLineDash(dashed ? [4, 3] : []);
     g.beginPath();
     series.forEach((p, i) => (i ? g.lineTo(x(p.t), y(p[k])) : g.moveTo(x(p.t), y(p[k]))));
     g.stroke();
   }
+  g.setLineDash([]);
 }
