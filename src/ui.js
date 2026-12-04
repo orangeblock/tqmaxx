@@ -47,7 +47,7 @@ export class UI {
     const drawers = [
       ['#toggle-left', 'no-left', 'scenarios and knobs', '‹', '›'],
       ['#toggle-right', 'no-right', 'inspector and events', '›', '‹'],
-      ['#toggle-bottom', 'no-bottom', 'charts', '▾', '▴'],
+      ['#toggle-bottom', 'no-bottom', 'charts', '›', '‹'],
     ];
     this.drawers = {};
     const narrow = matchMedia('(max-width: 600px)');
