@@ -44,7 +44,7 @@ test('CEL-STATES: a retry is recorded as RETRY, a failure as FAILURE', () => {
   const job = p.applyAsync();
   run(sim, 2);
   assert.equal(stored(sim, job).status, 'RETRY');
-  sim.cfg.onTaskError = 'fail';
+  sim.workers[0].cfg.onTaskError = 'fail'; // task code is per worker
   const failing = p.applyAsync();
   run(sim, 2);
   assert.equal(stored(sim, failing).status, 'FAILURE');

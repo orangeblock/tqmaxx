@@ -116,7 +116,7 @@ export class ResultConsumer {
       engine.jobLog(job, `${this.owner.name}: AsyncResult.get() returned None at once (ignore_result)`);
       return;
     }
-    const timeout = this.sim.cfg.getTimeout;
+    const timeout = this.owner.cfg.getTimeout;
     const w = { job, id, start: engine.time, state: 'PENDING' };
     if (timeout > 0) w.timer = engine.after(timeout, () => this.timedOut(w));
     this.waiting.set(id, w);
@@ -178,7 +178,7 @@ export class ResultConsumer {
     if (this.waiting.get(w.id) !== w) return;
     this.stats.timeouts++;
     this.engine.count('getTimeout');
-    this.engine.jobLog(w.job, `${this.owner.name}: get() raised TimeoutError after ${this.sim.cfg.getTimeout}s (state still ${w.state})`);
+    this.engine.jobLog(w.job, `${this.owner.name}: get() raised TimeoutError after ${this.owner.cfg.getTimeout}s (state still ${w.state})`);
     this.done(w);
   }
 

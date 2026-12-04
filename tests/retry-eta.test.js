@@ -32,7 +32,7 @@ test('CEL-ETA-PREFETCH: each held ETA task raises the prefetch count, so other w
   run(sim, 1);
   assert.equal(w.scheduled.length, 5); // base prefetch is only 2
   assert.equal(w.prefetchCount, 7);
-  sim.cfg.countdown = 0;
+  p.cfg.countdown = 0; // settings are per app replica
   const now = p.applyAsync();
   run(sim, 2);
   assert.equal(now.fate, 'SUCCESS');

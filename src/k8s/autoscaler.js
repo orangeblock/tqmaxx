@@ -14,7 +14,7 @@ export class Autoscaler {
     this.value = c.autoscaleTarget; // ref: KEDA-RABBITMQ (mode QueueLength, value per replica)
     this.minReplicas = c.autoscaleMin;
     this.maxReplicas = c.autoscaleMax;
-    this.countUnacked = c.autoscaleProtocol === 'http'; // ref: KEDA-RABBITMQ (amqp counts ready only)
+    this.protocol = c.autoscaleProtocol; // ref: KEDA-RABBITMQ (amqp counts ready only)
     this.syncPeriod = 15; // ref: HPA-SYNC
     this.downWindow = c.scaleDownWindow; // ref: HPA-BEHAVIOR (default 300 s)
     this.podStartDelay = c.podStartDelay; // ref: A32
@@ -31,6 +31,10 @@ export class Autoscaler {
   // ScaledObject deleted: the HPA goes away. Pods already starting or terminating carry on.
   stop() {
     this.timer.cancel();
+  }
+
+  get countUnacked() {
+    return this.protocol === 'http';
   }
 
   // Pods running (not terminating) plus pods still starting.

@@ -203,6 +203,7 @@ Global QoS was an open question here; phase 6 settles it as **Assumption A27**.
 - Countdown and expires on new tasks are arguments the app passes to `apply_async`.
 - Which tasks are reports, how long they take, and the `priority` passed to `apply_async` are app behaviour. So is which tasks `raise Reject`.
 - When the app revokes tasks, and which ones, is app behaviour. So is the beat schedule and how many beat processes are deployed.
-- The autoscaler is deployment configuration (KEDA ScaledObject): a knob creates or deletes it, and its settings live in its inspector. Changing the worker count by hand while it is on is overridden at the HPA's next check (HPA-SYNC).
+- The autoscaler is deployment configuration (KEDA ScaledObject): a knob creates or deletes it, and its settings live in its inspector. They are kept in the config, so turning it off and on again keeps them. Changing the worker count by hand while it is on is overridden at the HPA's next check (HPA-SYNC).
 - The beat-process knob adds or stops beat processes live, like the producer replicas knob.
+- Celery settings are per process: each app replica and each worker has its own copy (a worker's command-line options such as `-c` and `-Q` are per process; CEL-CONCURRENCY, CEL-WORKER-QUEUES). New instances (the count knobs, the autoscaler, a rolling restart) start from a template: the scenario config, updated by "Apply to all"; a rolling restart keeps each worker's own settings. Result settings, queue policies and the environment stay shared. The incoming call rate is load from users, split across app replicas, so it is an environment setting.
 - Whether a request waits for the task's result (`AsyncResult.get()`), how long after sending it asks, and its timeout are app behaviour.

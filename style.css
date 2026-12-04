@@ -84,6 +84,11 @@ aside {
 .ctl output { color: var(--text); font-family: ui-monospace, monospace; }
 .ctl.bool { flex-direction: row-reverse; justify-content: flex-end; align-items: center; gap: 8px; }
 input[type=range] { width: 100%; accent-color: var(--accent); }
+#inspector .knobs details { border: 1px solid var(--line); border-radius: 4px; margin-bottom: 6px; }
+#inspector .knobs summary { cursor: pointer; padding: 4px 8px; font-size: 12px; color: var(--text); }
+#inspector .knobs details[open] summary { border-bottom: 1px solid var(--line); margin-bottom: 6px; }
+#inspector .knobs details .ctl { padding: 0 8px; }
+#inspector .knobs .apply-all { margin: 0 8px 8px; }
 select { background: #202736; color: var(--text); border: 1px solid var(--line); border-radius: 4px; padding: 3px; }
 
 #view { grid-area: view; position: relative; overflow: hidden; }
@@ -178,5 +183,4 @@ details.refs ul { margin: 4px 0 0; padding-left: 16px; }
 details.refs a { color: var(--accent); }
 details.refs .assumption { color: var(--warn); }
 details.refs .assumption::after { content: ' (assumption)'; color: var(--muted); }
-#controls > button { margin-top: 6px; }
 #inspector code.body { display: block; font-size: 10px; color: var(--muted); word-break: break-all; }

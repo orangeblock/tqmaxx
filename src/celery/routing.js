@@ -32,9 +32,9 @@ export function declareFrame(cfg, queue) {
 
 // celery worker -Q: without it a worker consumes task_queues, here just the default queue.
 // ref: CEL-WORKER-QUEUES
-export function workerQueues(cfg, index) {
+export function workerQueues(cfg) {
   if (cfg.workerQueues === 'both') return [DEFAULT_QUEUE, REPORTS_QUEUE];
-  if (cfg.workerQueues === 'dedicated') return index === 1 ? [REPORTS_QUEUE] : [DEFAULT_QUEUE];
+  if (cfg.workerQueues === 'reports') return [REPORTS_QUEUE];
   return [DEFAULT_QUEUE];
 }
 

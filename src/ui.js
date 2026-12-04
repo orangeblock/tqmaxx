@@ -21,6 +21,7 @@ export class UI {
   constructor(app) {
     this.app = app;
     this.selection = null;
+    this.openGroups = new Set();
     this.bindTopBar();
   }
 
@@ -127,42 +128,40 @@ export class UI {
     root.innerHTML = '';
     this.inputs = [];
     for (const k of this.stack.knobs) {
-      if (k.group) {
-        root.insertAdjacentHTML('beforeend', `<h4>${k.group}</h4>`);
-        continue;
-      }
-      const row = document.createElement('label');
-      row.className = 'ctl';
-      const r = k.ref && REFS[k.ref];
-      const ref = r?.url ? ` <a class="ref" href="${r.url}" target="_blank" rel="noopener" title="${esc(r.title)}">docs</a>` : '';
-      let input;
-      if (k.options) {
-        input = document.createElement('select');
-        input.innerHTML = k.options.map(([v, t]) => `<option value="${v}">${t}</option>`).join('');
-        input.onchange = () => this.setKnob(k, k.num ? Number(input.value) : input.value);
-        row.innerHTML = `<span><span>${k.label}${ref}</span></span>`;
-      } else if (k.bool) {
-        input = document.createElement('input');
-        input.type = 'checkbox';
-        input.onchange = () => this.setKnob(k, input.checked);
-        row.classList.add('bool');
-        row.innerHTML = `<span><span>${k.label}${ref}</span></span>`;
-      } else {
-        input = document.createElement('input');
-        Object.assign(input, { type: 'range', min: k.min, max: k.max, step: k.step });
-        input.oninput = () => this.setKnob(k, Number(input.value));
-        row.innerHTML = `<span><span>${k.label}${ref}</span><output></output></span>`;
-      }
-      row.appendChild(input);
-      root.appendChild(row);
-      this.inputs.push({ k, input, out: row.querySelector('output') });
+      if (k.group) root.insertAdjacentHTML('beforeend', `<h4>${k.group}</h4>`);
+      else root.appendChild(this.knobRow(k, this.inputs));
     }
-    for (const [label, fn] of this.stack.globalActions || []) {
-      const b = document.createElement('button');
-      b.textContent = label;
-      b.onclick = () => fn(this.sim);
-      root.appendChild(b);
+  }
+
+  // One setting: a slider, checkbox or select. Reads and writes sim.cfg[k.key], or k.get / k.set.
+  knobRow(k, list) {
+    const row = document.createElement('label');
+    row.className = 'ctl';
+    const r = k.ref && REFS[k.ref];
+    const ref = r?.url ? ` <a class="ref" href="${r.url}" target="_blank" rel="noopener" title="${esc(r.title)}">docs</a>` : '';
+    let input;
+    if (k.options) {
+      input = document.createElement('select');
+      input.innerHTML = k.options.map(([v, t]) => `<option value="${v}">${t}</option>`).join('');
+      input.onchange = () => this.setKnob(k, k.num ? Number(input.value) : input.value);
+      row.innerHTML = `<span><span>${k.label}${ref}</span></span>`;
+    } else if (k.bool) {
+      input = document.createElement('input');
+      input.type = 'checkbox';
+      input.onchange = () => this.setKnob(k, input.checked);
+      row.classList.add('bool');
+      row.innerHTML = `<span><span>${k.label}${ref}</span></span>`;
+    } else {
+      input = document.createElement('input');
+      Object.assign(input, { type: 'range', min: k.min, max: k.max, step: k.step });
+      input.oninput = () => this.setKnob(k, Number(input.value));
+      row.innerHTML = `<span><span>${k.label}${ref}</span><output></output></span>`;
     }
+    row.appendChild(input);
+    const entry = { k, input, out: row.querySelector('output') };
+    list.push(entry);
+    if (this.sim) this.syncKnob(entry);
+    return row;
   }
 
   setKnob(k, v) {
@@ -171,15 +170,18 @@ export class UI {
     this.syncKnobs();
   }
 
-  syncKnobs() {
-    for (const { k, input, out } of this.inputs) {
-      const v = k.get ? k.get(this.sim) : this.sim.cfg[k.key];
-      if (document.activeElement !== input) {
-        if (k.bool) input.checked = v;
-        else input.value = v;
-      }
-      if (out) out.textContent = k.pct ? `${Math.round(v * 100)}%` : v;
+  syncKnob({ k, input, out }) {
+    const v = k.get ? k.get(this.sim) : this.sim.cfg[k.key];
+    if (document.activeElement !== input) {
+      if (k.bool) input.checked = v;
+      else input.value = v;
     }
+    if (out) out.textContent = k.fmt ? k.fmt(v) : k.pct ? `${Math.round(v * 100)}%` : v;
+  }
+
+  syncKnobs() {
+    for (const e of this.inputs) this.syncKnob(e);
+    for (const e of this.inspectorInputs ?? []) this.syncKnob(e);
   }
 
   // ---------- inspector ----------
@@ -189,8 +191,10 @@ export class UI {
     const el = $('#inspector');
     if (!ref) {
       el.innerHTML = '<p class="muted">Click a component or any message to inspect it.</p>';
+      this.inspectorInputs = [];
       return;
     }
+    this.inspectorInputs = [];
     if (ref.kind === 'job') {
       el.innerHTML = `<h3>Message #${ref.job.id}</h3><div class="actions"></div><div class="live"></div>${messageHtml(ref.job)}`;
       for (const [label, fn] of this.stack.jobActions?.(this.sim, ref.job) ?? []) {
@@ -213,15 +217,28 @@ export class UI {
       b.onclick = () => { fn(); this.select(ref); };
       act.appendChild(b);
     }
-    const comp = info.target;
-    for (const [label, key, min, max, step, fmt] of info.knobs || []) {
-      const row = document.createElement('label');
-      row.className = 'ctl';
-      row.innerHTML = `<span><span>${label}</span><output>${fmt(comp[key])}</output></span>`;
-      const i = Object.assign(document.createElement('input'), { type: 'range', min, max, step, value: comp[key] });
-      i.oninput = () => { comp[key] = Number(i.value); row.querySelector('output').textContent = fmt(comp[key]); };
-      row.appendChild(i);
-      el.querySelector('.knobs').appendChild(row);
+    // Settings come in groups ({ group } entries), each a collapsible section that stays open
+    // or closed across selections.
+    this.inspectorInputs = [];
+    let box = null;
+    for (const k of info.settings || []) {
+      if (k.group || !box) {
+        const name = k.group ?? 'Settings';
+        const d = document.createElement('details');
+        d.open = this.openGroups.has(name);
+        d.ontoggle = () => (d.open ? this.openGroups.add(name) : this.openGroups.delete(name));
+        d.innerHTML = `<summary>${esc(name)}</summary>`;
+        if (k.apply) {
+          const [label, fn] = k.apply;
+          const b = Object.assign(document.createElement('button'), { className: 'apply-all', textContent: label });
+          b.onclick = () => { fn(); this.syncKnobs(); };
+          d.appendChild(b);
+        }
+        el.querySelector('.knobs').appendChild(d);
+        box = d;
+        if (k.group) continue;
+      }
+      box.appendChild(this.knobRow(k, this.inspectorInputs));
     }
     this.refreshInspector();
   }

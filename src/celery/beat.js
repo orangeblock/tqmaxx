@@ -8,10 +8,14 @@ import { REPORT } from './routing.js';
 export class CeleryBeat extends CeleryProducer {
   constructor(sim, name) {
     super(sim, name, 'beat');
-    this.interval = sim.cfg.beatInterval;
+    this.cfg.beatInterval = sim.cfg.beatInterval; // its own copy, like the other settings
     // ref: CEL-BEAT-INTERVAL (first run one interval after start, then one interval after the last)
     this.nextRun = sim.engine.time + this.interval;
     this.runs = 0;
+  }
+
+  get interval() {
+    return this.cfg.beatInterval;
   }
 
   tick() {

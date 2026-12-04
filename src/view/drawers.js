@@ -67,7 +67,7 @@ function producer(v, p, r) {
     [`calls ${s.calls} · retries ${s.retries}`, C.muted],
     [`OperationalError ${s.errors}`, s.errors ? C.bad : C.faint],
     ...(g2.calls ? [[`get() ok ${g2.ok} · errors ${g2.timeouts + g2.errors}`, g2.timeouts + g2.errors ? C.bad : C.faint]] : []),
-    [`confirm_publish ${p.sim.cfg.confirms ? 'on' : 'off'}`, C.faint],
+    [`confirm_publish ${p.cfg.confirms ? 'on' : 'off'}`, C.faint],
   ];
   lines.forEach(([t, color], i) => {
     if (yy + 14 * i < r.y + r.h - 6) v.mono(t, r.x + 10, yy + 4 + 14 * i, color, 9);
@@ -81,7 +81,7 @@ function worker(v, w, r, sim) {
   v.text(w.name, r.x + 10, r.y + 17, C.text, 12, 600);
   v.mono(w.status(), r.x + 70, r.y + 17, statusColor(w), 10);
   // one consumer per queue, each with the full prefetch (ref: A27)
-  v.mono(`prefetch ${w.prefetchCount || '∞'} = ${sim.cfg.prefetchMultiplier}×${w.concurrency}${w.scheduled.length ? `+${w.scheduled.length}` : ''}${w.queues.length > 1 ? ' per queue' : ''}`, r.x + r.w - 10, r.y + 17, w.scheduled.length ? MSG.eta : C.muted, 9, 'right');
+  v.mono(`prefetch ${w.prefetchCount || '∞'} = ${w.cfg.prefetchMultiplier}×${w.concurrency}${w.scheduled.length ? `+${w.scheduled.length}` : ''}${w.queues.length > 1 ? ' per queue' : ''}`, r.x + r.w - 10, r.y + 17, w.scheduled.length ? MSG.eta : C.muted, 9, 'right');
   const s = w.stats;
   v.mono(`-Q ${w.queues.join(',')} · ${w.acksLate ? 'late' : 'early'} ack${w.slowFactor > 1 ? ` · slow x${w.slowFactor}` : ''} · ok ${s.succeeded} · fail ${s.failed}${s.retried ? ` · retry ${s.retried}` : ''}${s.revoked ? ` · revoked ${s.revoked}` : ''}${s.workerLost ? ` · lost proc ${s.workerLost}` : ''}${s.resultLost ? ` · state lost ${s.resultLost}` : ''}`, r.x + 10, r.y + 31, C.faint, 9);
 

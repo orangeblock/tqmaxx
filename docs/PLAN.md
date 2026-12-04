@@ -148,7 +148,8 @@ Each phase ends with something that works in the browser, headless tests for the
 - Not modelled: `revoke(terminate=True)`, revoke limits, crontab schedules, scale to zero.
 
 ### Next: UI cleanup
-- Group the scenario list by topic; keep new settings in component inspectors rather than the global knob list.
+- Done: settings live in the inspector of the component they configure, in collapsible groups. Each app replica and worker has its own copy of its Celery settings and task code; "Apply to all" copies a group to its peers and to the template new instances start from. The left panel keeps component counts and the environment (incoming call rate, latencies, supervisor restart delay).
+- To do: group the scenario list by topic.
 
 ### Remaining candidates from the original phases 7–9 (not scheduled)
 - Cheap enough, real lessons: RabbitMQ memory alarm blocking publishers (needs a memory estimate, an assumption); an idempotency-key toggle on tasks (app behaviour) as the fix for the duplicate scenarios.

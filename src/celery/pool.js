@@ -35,7 +35,7 @@ export class ProducerPool {
   }
 
   get limit() {
-    return this.sim.cfg.poolLimit;
+    return this.owner.cfg.poolLimit;
   }
 
   get inUse() {
@@ -50,7 +50,7 @@ export class ProducerPool {
   // hooks.onReturn(call) / hooks.onFail(call, reason) are optional.
   send(job, message, route, hooks = {}) {
     job.message = message;
-    job.inSender = this.sim.cfg.confirms;
+    job.inSender = this.owner.cfg.confirms;
     const call = { job, message, route, hooks, retries: 0, state: 'acquiring', start: this.engine.time };
     this.acquire(call);
     return call;
@@ -99,7 +99,7 @@ export class ProducerPool {
     conn.label = `${this.owner.name} pool#${this.nextSlot++}`;
     entry.conn = conn;
     entry.seq = 0;
-    entry.confirms = this.sim.cfg.confirms;
+    entry.confirms = this.owner.cfg.confirms;
     // ref: KOMBU-CONFIRM-PUBLISH
     if (entry.confirms) conn.send('client', { type: 'confirm.select' });
     this.stats.opened++;
@@ -115,7 +115,7 @@ export class ProducerPool {
     entry.conn.declared ??= new Set();
     if (!entry.conn.declared.has(route.queue)) {
       entry.conn.declared.add(route.queue);
-      entry.conn.send('client', declareFrame(this.sim.cfg, route.queue));
+      entry.conn.send('client', declareFrame(this.owner.cfg, route.queue));
     }
     entry.seq++;
     call.state = entry.confirms ? 'awaiting confirm' : 'publishing';
@@ -172,7 +172,7 @@ export class ProducerPool {
   connectionError(entry, reason) {
     const p = RETRY_POLICY;
     const call = entry.call;
-    if (!this.sim.cfg.publishRetry || call.retries >= p.maxRetries) {
+    if (!this.owner.cfg.publishRetry || call.retries >= p.maxRetries) {
       this.fail(call, reason);
       this.release(entry);
       return;

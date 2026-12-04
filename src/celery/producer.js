@@ -6,6 +6,7 @@ import { AmqpClient } from '../amqp/client.js';
 import { ProducerPool, uuid } from './pool.js';
 import { ResultConsumer } from './backend.js';
 import { PROCESS, REPORT, routeFor, priorityFor } from './routing.js';
+import { ownSettings } from '../core/settings.js';
 
 export { RETRY_POLICY } from './pool.js';
 
@@ -26,9 +27,16 @@ export function taskMessage(job, { id, origin, persistent, retries = 0, eta = nu
   };
 }
 
+// Celery app settings each app replica has its own copy of.
+export const PRODUCER_SETTINGS = [
+  'persistent', 'confirms', 'publishRetry', 'poolLimit', 'countdown', 'expires', 'resultGet', 'getDelay', 'getTimeout',
+  'reportShare', 'processPriority', 'reportPriority', 'poisonRate', 'poisonKind', 'reportRoute',
+];
+
 export class CeleryProducer extends AmqpClient {
-  constructor(sim, name, kind = 'producer') {
+  constructor(sim, name, kind = 'producer', from = undefined) {
     super(sim, kind, name);
+    this.cfg = ownSettings(sim, PRODUCER_SETTINGS, from);
     this.publisher = new ProducerPool(this);
     this.stats = this.publisher.stats;
     this.stats.calls = 0;
@@ -74,9 +82,9 @@ export class CeleryProducer extends AmqpClient {
 
   // ref: CEL-ETA, CEL-EXPIRES (countdown and expires are seconds from now)
   // Without a task name the app picks one: a report with probability reportShare.
-  applyAsync(task = null, { countdown = this.sim.cfg.countdown, expires = this.sim.cfg.expires } = {}) {
+  applyAsync(task = null, { countdown = this.cfg.countdown, expires = this.cfg.expires } = {}) {
     const engine = this.engine;
-    const c = this.sim.cfg;
+    const c = this.cfg;
     const job = engine.newJob(this.name);
     job.task = task ?? (c.reportShare > 0 && engine.chance(c.reportShare) ? REPORT : PROCESS);
     if (job.task === REPORT) job.shape = 'round';
@@ -100,7 +108,7 @@ export class CeleryProducer extends AmqpClient {
   // App behaviour: the request then waits for the result, at once or after a delay.
   // ref: CEL-GET
   afterReturn(job) {
-    const c = this.sim.cfg;
+    const c = this.cfg;
     if (c.resultGet !== 'get') return;
     const results = this.results;
     this.engine.after(c.getDelay, () => {

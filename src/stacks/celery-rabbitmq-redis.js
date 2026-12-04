@@ -58,7 +58,7 @@ const defaults = {
   reportTime: 8, // app behaviour: mean duration of a report task
   reportRoute: 'off', // ref: CEL-TASK-ROUTES ('off' | 'reports': task_routes sends reports to queue 'reports')
   workerStateDb: false, // ref: CEL-STATEDB (celery worker --statedb)
-  workerQueues: 'default', // ref: CEL-WORKER-QUEUES ('default' | 'both' | 'dedicated': worker slot 1 runs -Q reports)
+  workerQueues: 'default', // ref: CEL-WORKER-QUEUES ('default' | 'reports' | 'both'; 'dedicated' = slot 1 reports, others default)
   maxPriority: 0, // ref: CEL-PRIORITY (task_queue_max_priority; 0 = no priority queues)
   processPriority: -1, // ref: CEL-PRIORITY (-1 = not set)
   reportPriority: -1,
@@ -67,6 +67,7 @@ const defaults = {
   queueMessageTtl: 0, // ref: RMQ-TTL (seconds; 0 = none)
   deadLetter: false, // ref: RMQ-DLX, A29
   beatCount: 0, // celery beat processes (0 = none)
+  slowFactor: 1, // app behaviour: a worker host's slowdown (noisy neighbour), x task work time
   beatInterval: 20, // ref: CEL-BEAT-INTERVAL (schedule entry 'report': every N seconds)
   autoscale: false, // KEDA ScaledObject on the worker Deployment (scenario setting)
   autoscaleTarget: 20, // ref: KEDA-RABBITMQ (value: messages per replica)
@@ -128,15 +129,16 @@ function build(sim) {
       sim.engine.log('info', 'KEDA ScaledObject deleted: the workers stay at their current count');
     }
   };
-  sim.addProducer = () => {
-    const p = new CeleryProducer(sim, `app-${++pN}`);
+  // New instances copy their settings from `from`, or from the shared config (the template).
+  sim.addProducer = (from) => {
+    const p = new CeleryProducer(sim, `app-${++pN}`, 'producer', from);
     sim.producers.push(p);
     return p;
   };
-  sim.addWorker = () => {
+  sim.addWorker = (from) => {
     // the slot is the worker's place among running workers; 'dedicated' -Q gives slot 1 the reports queue
     const slot = sim.workers.filter((x) => !x.shutdown).length + 1;
-    const w = new CeleryWorker(sim, `worker-${++wN}`, slot);
+    const w = new CeleryWorker(sim, `worker-${++wN}`, slot, from);
     sim.workers.push(w);
     w.connect();
   };
@@ -150,10 +152,17 @@ function build(sim) {
     active.slice(n).forEach((w) => w.warmShutdown());
   };
   // Settings such as concurrency and prefetch only apply to a freshly started worker.
+  // Each replacement starts with the settings of the worker it replaces.
   sim.rollingRestart = () => {
     const active = sim.workers.filter((w) => !w.shutdown);
     active.forEach((w) => w.warmShutdown());
-    active.forEach(() => sim.addWorker());
+    active.forEach((w) => sim.addWorker(w.cfg));
+  };
+  // Copies some settings of one instance to all its peers and to the template for new ones.
+  sim.applyToAll = (from, keys) => {
+    const peers = { worker: sim.workers, beat: sim.beats, producer: sim.producers }[from.kind];
+    for (const x of [sim.cfg, ...peers.map((p) => p.cfg)]) for (const k of keys) x[k] = from.cfg[k];
+    sim.engine.log('info', `${from.name}: settings applied to all ${PEERS[from.kind]} (${keys.length})`);
   };
   sim.setProducerCount = (n) => {
     for (let i = sim.producers.length; i < n; i++) sim.addProducer();
@@ -236,10 +245,10 @@ const scenarios = [
   {
     id: 'hol',
     name: 'Prefetch: tasks stuck behind a slow worker',
-    watch: 'worker-1 is 10x slower (say, a noisy neighbour). It still reserves 8 messages, which wait behind its slow processes while worker-2 goes idle once the queue is empty. Fix from the optimizing guide: task_acks_late=True with worker_prefetch_multiplier=1 reserves only one task per process. Change both, then press "Restart workers" to apply.',
+    watch: 'worker-1 is 10x slower (say, a noisy neighbour). It still reserves 8 messages, which wait behind its slow processes while worker-2 goes idle once the queue is empty. Fix from the optimizing guide: task_acks_late=True with worker_prefetch_multiplier=1 reserves only one task per process. Change both in the worker inspector, then press "Restart all workers" there.',
     cfg: { publishRate: 2 },
     refs: ['CEL-PREFETCH', 'CEL-RESERVED', 'CEL-ACK-LATE'],
-    setup: (sim) => { w(sim, 0).slowFactor = 10; },
+    setup: (sim) => { w(sim, 0).cfg.slowFactor = 10; },
   },
   {
     id: 'partition',
@@ -449,7 +458,7 @@ const scenarios = [
   {
     id: 'unconsumed-queue',
     name: 'Routed to a queue no worker consumes',
-    watch: 'task_routes sends reports to queue "reports", but the workers were started without -Q, so they consume only "celery". Reports pile up in "reports" with no consumer, and nothing errors: apply_async succeeded. Set "Workers consume" to both queues and press "Restart workers".',
+    watch: 'task_routes sends reports to queue "reports", but the workers were started without -Q, so they consume only "celery". Reports pile up in "reports" with no consumer, and nothing errors: apply_async succeeded. In the worker inspector, set "Workers consume" to both queues and press "Restart all workers".',
     cfg: { reportShare: 0.15, publishRate: 1.5, reportRoute: 'reports' },
     refs: ['CEL-TASK-ROUTES', 'CEL-WORKER-QUEUES', 'CEL-AUTO-QUEUE'],
   },
@@ -539,70 +548,144 @@ const scenarios = [
   },
 ];
 
+// Left panel: what exists, and the environment. Everything else is in the component's inspector.
 const knobs = [
-  { group: 'Celery producers (your app)' },
-  { label: 'Producer replicas', min: 0, max: 6, step: 1, get: (s) => s.producers.length, set: (s, v) => s.setProducerCount(v) },
+  { group: 'Components' },
+  { label: 'App (producer) replicas', min: 0, max: 6, step: 1, get: (s) => s.producers.length, set: (s, v) => s.setProducerCount(v) },
   { label: 'celery beat processes', min: 0, max: 2, step: 1, ref: 'CEL-BEAT', get: (s) => s.beats.length, set: (s, v) => s.setBeatCount(v) },
-  { key: 'publishRate', label: 'apply_async calls per second (total)', min: 0, max: 20, step: 0.5 },
+  { label: 'Workers', min: 0, max: 8, step: 1, get: (s) => s.workers.filter((x) => !x.shutdown).length, set: (s, v) => s.setWorkerCount(v) },
+  { label: 'KEDA autoscaling on queue length', bool: true, ref: 'KEDA-SCALEDOBJECT', get: (s) => !!s.autoscaler, set: (s, v) => s.setAutoscale(v) },
+  { group: 'Environment' },
+  { key: 'publishRate', label: 'Incoming apply_async calls per second (split across app replicas)', min: 0, max: 20, step: 0.5 },
+  { key: 'latency', label: 'Network latency (s)', min: 0.1, max: 2, step: 0.05, ref: 'A5' },
+  { key: 'redisLatency', label: 'Network latency to Redis (s)', min: 0.01, max: 2, step: 0.01, ref: 'A5' },
+  { key: 'restartDelay', label: 'Supervisor restart delay (s, 0 = never)', min: 0, max: 60, step: 1 },
+];
+
+// Celery app config used when calling tasks: each app replica has its own (PRODUCER_SETTINGS).
+const producerSettings = [
+  { group: 'Publishing' },
   { key: 'persistent', label: 'task_default_delivery_mode persistent', bool: true, ref: 'CEL-DELIVERY-MODE' },
   { key: 'confirms', label: 'confirm_publish (new connections)', bool: true, ref: 'KOMBU-CONFIRM-PUBLISH' },
   { key: 'publishRetry', label: 'task_publish_retry', bool: true, ref: 'CEL-PUBLISH-RETRY' },
   { key: 'poolLimit', label: 'broker_pool_limit (0 = no pool)', options: [[0, '0 (no pool)'], [1, '1'], [3, '3'], [10, '10 (default)']], num: true, ref: 'CEL-POOL' },
   { key: 'countdown', label: 'countdown on new tasks (s, 0 = none)', min: 0, max: 120, step: 1, ref: 'CEL-ETA' },
   { key: 'expires', label: 'expires on new tasks (s, 0 = none)', min: 0, max: 120, step: 1, ref: 'CEL-EXPIRES' },
+  { group: 'Waiting for the result' },
   { key: 'resultGet', label: 'Then wait for the result', options: [['off', 'no (fire and forget)'], ['get', 'AsyncResult.get()']] },
   { key: 'getDelay', label: 'call get() after (s)', min: 0, max: 120, step: 1 },
   { key: 'getTimeout', label: 'get(timeout) (s, 0 = None)', min: 0, max: 120, step: 1, ref: 'CEL-GET' },
+  { group: 'Tasks sent' },
   { key: 'reportShare', label: 'Share of calls that send a report (circles)', min: 0, max: 1, step: 0.05, pct: true },
   { key: 'processPriority', label: 'priority= on quick tasks (-1 = unset)', min: -1, max: 10, step: 1, ref: 'CEL-PRIORITY' },
   { key: 'reportPriority', label: 'priority= on reports (-1 = unset)', min: -1, max: 10, step: 1, ref: 'CEL-PRIORITY' },
   { key: 'poisonRate', label: 'Poison task rate', min: 0, max: 0.5, step: 0.01, pct: true },
   { key: 'poisonKind', label: 'Poison task', options: [['raise', 'raises an exception'], ['oom', 'gets OOM-killed']] },
-  { group: 'Routing' },
   { key: 'reportRoute', label: 'task_routes for app.tasks.report', options: [['off', 'none (default queue)'], ['reports', "{'queue': 'reports'}"]], ref: 'CEL-TASK-ROUTES' },
-  { key: 'workerQueues', label: 'Workers consume (-Q, on restart)', options: [['default', 'no -Q (celery)'], ['both', '-Q celery,reports'], ['dedicated', 'worker 1: reports, others: celery']], ref: 'CEL-WORKER-QUEUES' },
-  { group: 'RabbitMQ' },
-  { key: 'heartbeat', label: 'Heartbeat timeout (s, 0 = off)', min: 0, max: 120, step: 1, ref: 'RMQ-HEARTBEAT' },
+];
+
+// RabbitMQ policy on the task queues.
+const queueSettings = [
+  { group: 'Policy on task queues' },
   { key: 'queueMaxLength', label: 'Policy: max-length (0 = none)', min: 0, max: 200, step: 5, ref: 'RMQ-MAXLENGTH' },
   { key: 'queueOverflow', label: 'Policy: overflow', options: [['drop-head', 'drop-head (default)'], ['reject-publish', 'reject-publish'], ['reject-publish-dlx', 'reject-publish-dlx']], ref: 'RMQ-MAXLENGTH' },
   { key: 'queueMessageTtl', label: 'Policy: message-ttl (s, 0 = none)', min: 0, max: 120, step: 1, ref: 'RMQ-TTL' },
   { key: 'deadLetter', label: "Policy: dead-letter-exchange 'dlx'", bool: true, ref: 'RMQ-DLX' },
-  { group: 'Celery workers' },
-  { label: 'Workers', min: 0, max: 8, step: 1, get: (s) => s.workers.filter((x) => !x.shutdown).length, set: (s, v) => s.setWorkerCount(v) },
-  { label: 'KEDA autoscaling on queue length', bool: true, ref: 'KEDA-SCALEDOBJECT', get: (s) => !!s.autoscaler, set: (s, v) => s.setAutoscale(v) },
+];
+
+const brokerSettings = [
+  { group: 'Connections' },
+  { key: 'heartbeat', label: 'Heartbeat timeout (s, 0 = off)', min: 0, max: 120, step: 1, ref: 'RMQ-HEARTBEAT' },
+];
+
+// Celery worker config: each worker has its own (WORKER_SETTINGS).
+const workerSettings = [
+  { group: 'Worker settings' },
+  { key: 'workerQueues', label: 'Consumes (-Q, on restart)', options: [['default', 'no -Q (celery)'], ['reports', '-Q reports'], ['both', '-Q celery,reports']], ref: 'CEL-WORKER-QUEUES' },
   { key: 'concurrency', label: 'concurrency (on restart)', min: 1, max: 8, step: 1, ref: 'CEL-CONCURRENCY' },
   { key: 'prefetchMultiplier', label: 'worker_prefetch_multiplier (on restart)', min: 0, max: 16, step: 1, ref: 'CEL-PREFETCH' },
   { key: 'acksLate', label: 'task_acks_late (on restart)', bool: true, ref: 'CEL-ACK-LATE' },
   { key: 'rejectOnWorkerLost', label: 'task_reject_on_worker_lost', bool: true, ref: 'CEL-WORKER-LOST' },
+  { key: 'retryOnWorkerLost', label: 'task_retry_on_worker_lost', bool: true, ref: 'CEL-RETRY-ON-WORKER-LOST' },
   { key: 'cancelOnConnLoss', label: 'cancel long-running tasks on connection loss', bool: true, ref: 'CEL-CONN-LOSS' },
   { key: 'softTimeLimit', label: 'task_soft_time_limit (s, 0 = none)', min: 0, max: 20, step: 0.5, ref: 'CEL-TIME-LIMITS' },
   { key: 'hardTimeLimit', label: 'task_time_limit (s, 0 = none)', min: 0, max: 30, step: 0.5, ref: 'CEL-TIME-LIMITS' },
   { key: 'maxTasksPerChild', label: 'worker_max_tasks_per_child (0 = none)', min: 0, max: 50, step: 1, ref: 'CEL-MAX-TASKS-PER-CHILD' },
   { key: 'etaTaskLimit', label: 'worker_eta_task_limit (0 = none)', min: 0, max: 50, step: 1, ref: 'CEL-ETA-LIMIT' },
-  { key: 'retryOnWorkerLost', label: 'task_retry_on_worker_lost', bool: true, ref: 'CEL-RETRY-ON-WORKER-LOST' },
   { key: 'workerStateDb', label: '--statedb (on restart)', bool: true, ref: 'CEL-STATEDB' },
-  { group: 'Result backend (Redis)' },
-  { key: 'trackStarted', label: 'task_track_started', bool: true, ref: 'CEL-TRACK-STARTED' },
-  { key: 'ignoreResult', label: 'task_ignore_result', bool: true, ref: 'CEL-IGNORE-RESULT' },
-  { key: 'storeErrorsEvenIfIgnored', label: 'task_store_errors_even_if_ignored', bool: true, ref: 'CEL-IGNORE-RESULT' },
-  { key: 'resultExpires', label: 'result_expires', options: [[86400, '1 day (default)'], [3600, '1 hour'], [60, '60 s'], [20, '20 s'], [0, '0 (never)']], num: true, ref: 'CEL-RESULT-EXPIRES' },
-  { key: 'redisSocketTimeout', label: 'redis_socket_timeout (s)', min: 1, max: 120, step: 1, ref: 'CEL-REDIS-TIMEOUTS' },
-  { key: 'redisPersistence', label: 'Redis persistence', options: [['rdb', 'RDB snapshots (default)'], ['aof', 'AOF, fsync every second'], ['none', 'none']], ref: 'REDIS-RDB' },
-  { group: 'Task code: on exception' },
+  { key: 'slowFactor', label: 'Host slowdown factor', min: 1, max: 20, step: 0.5, fmt: (v) => `x${v}` },
+];
+
+// The task code each worker runs.
+const taskCodeSettings = [
+  { group: 'Task code' },
+  { key: 'taskTime', label: 'Mean task work time (s)', min: 0.1, max: 10, step: 0.1 },
+  { key: 'reportTime', label: 'Mean report work time (s)', min: 0.5, max: 30, step: 0.5 },
+  { key: 'taskErrorRate', label: 'Task error rate', min: 0, max: 1, step: 0.01, pct: true },
   { key: 'onTaskError', label: 'When the task raises', options: [['fail', 'let it fail'], ['retry', 'self.retry(exc=exc)'], ['autoretry', 'autoretry_for=(Exception,)'], ['reject', 'raise Reject(exc, requeue=False)']], ref: 'CEL-RETRY' },
   { key: 'maxRetries', label: 'max_retries (-1 = None, forever)', min: -1, max: 10, step: 1, ref: 'CEL-MAX-RETRIES' },
   { key: 'defaultRetryDelay', label: 'default_retry_delay (s)', min: 0, max: 180, step: 1, ref: 'CEL-RETRY' },
   { key: 'retryBackoff', label: 'retry_backoff (0 = off; autoretry only)', min: 0, max: 10, step: 1, ref: 'CEL-RETRY-BACKOFF' },
   { key: 'retryBackoffMax', label: 'retry_backoff_max (s)', min: 1, max: 600, step: 1, ref: 'CEL-RETRY-BACKOFF' },
   { key: 'retryJitter', label: 'retry_jitter', bool: true, ref: 'CEL-RETRY-BACKOFF' },
-  { group: 'Work' },
-  { key: 'taskTime', label: 'Mean task work time (s)', min: 0.1, max: 10, step: 0.1 },
-  { key: 'reportTime', label: 'Mean report work time (s)', min: 0.5, max: 30, step: 0.5 },
-  { key: 'taskErrorRate', label: 'Task error rate', min: 0, max: 1, step: 0.01, pct: true },
-  { key: 'restartDelay', label: 'Supervisor restart delay (s, 0 = never)', min: 0, max: 60, step: 1 },
-  { group: 'Environment' },
-  { key: 'latency', label: 'Network latency (s)', min: 0.1, max: 2, step: 0.05, ref: 'A5' },
-  { key: 'redisLatency', label: 'Network latency to Redis (s)', min: 0.01, max: 2, step: 0.01, ref: 'A5' },
+];
+
+const beatSettings = [
+  { group: 'Beat settings' },
+  { key: 'beatInterval', label: 'Interval (s)', min: 5, max: 120, step: 1, fmt: (v) => `${v}s`, ref: 'CEL-BEAT-INTERVAL' },
+];
+
+// Celery result settings plus the Redis server's persistence.
+const resultSettings = [
+  { group: 'Celery result settings' },
+  { key: 'trackStarted', label: 'task_track_started', bool: true, ref: 'CEL-TRACK-STARTED' },
+  { key: 'ignoreResult', label: 'task_ignore_result', bool: true, ref: 'CEL-IGNORE-RESULT' },
+  { key: 'storeErrorsEvenIfIgnored', label: 'task_store_errors_even_if_ignored', bool: true, ref: 'CEL-IGNORE-RESULT' },
+  { key: 'resultExpires', label: 'result_expires', options: [[86400, '1 day (default)'], [3600, '1 hour'], [60, '60 s'], [20, '20 s'], [0, '0 (never)']], num: true, ref: 'CEL-RESULT-EXPIRES' },
+  { key: 'redisSocketTimeout', label: 'redis_socket_timeout (s)', min: 1, max: 120, step: 1, ref: 'CEL-REDIS-TIMEOUTS' },
+];
+
+const redisSettings = [
+  { group: 'Redis server' },
+  { key: 'redisPersistence', label: 'Redis persistence', options: [['rdb', 'RDB snapshots (default)'], ['aof', 'AOF, fsync every second'], ['none', 'none']], ref: 'REDIS-RDB' },
+];
+
+const PEERS = { worker: 'workers', beat: 'beats', producer: 'app replicas' };
+
+// One instance's settings: each reads and writes its own copy, and each group has a button
+// that copies the group to all peers.
+function instanceSettings(sim, list, target) {
+  const groupKeys = [];
+  for (const k of list) (k.group ? groupKeys.push([]) : groupKeys.at(-1).push(k.key));
+  let g = -1;
+  return list.map((k) => {
+    if (!k.group) return { ...k, get: () => target.cfg[k.key], set: (_, v) => { target.cfg[k.key] = v; } };
+    const keys = groupKeys[++g];
+    return { ...k, apply: [`Apply to all ${PEERS[target.kind]}`, () => sim.applyToAll(target, keys)] };
+  });
+}
+
+// Each setting changes the running autoscaler and the config it is created from.
+const scalerKnob = (label, field, key, more) => ({
+  label, ...more,
+  get: (s) => s.autoscaler?.[field] ?? s.cfg[key],
+  set: (s, v) => {
+    s.cfg[key] = v;
+    if (s.autoscaler) s.autoscaler[field] = v;
+  },
+});
+const autoscalerSettings = [
+  { group: 'ScaledObject and HPA' },
+  scalerKnob('value (messages per replica)', 'value', 'autoscaleTarget', { min: 1, max: 100, step: 1, ref: 'KEDA-RABBITMQ' }),
+  scalerKnob('protocol', 'protocol', 'autoscaleProtocol', { options: [['amqp', 'amqp (ready only)'], ['http', 'http (ready + unacked)']] }),
+  scalerKnob('minReplicaCount', 'minReplicas', 'autoscaleMin', { min: 1, max: 8, step: 1, ref: 'KEDA-SCALEDOBJECT' }),
+  scalerKnob('maxReplicaCount', 'maxReplicas', 'autoscaleMax', { min: 1, max: 16, step: 1, ref: 'KEDA-SCALEDOBJECT' }),
+  scalerKnob('Scale-down stabilization (s)', 'downWindow', 'scaleDownWindow', { min: 0, max: 300, step: 15, fmt: (v) => `${v}s`, ref: 'HPA-BEHAVIOR' }),
+  scalerKnob('terminationGracePeriodSeconds', 'grace', 'terminationGrace', { min: 5, max: 120, step: 5, fmt: (v) => `${v}s`, ref: 'K8S-TERMINATION' }),
+];
+
+const downstreamSettings = [
+  { group: 'Behaviour' },
   { key: 'downstreamLatency', label: 'Downstream latency (s)', min: 0, max: 10, step: 0.1 },
   { key: 'downstreamErrorRate', label: 'Downstream error rate', min: 0, max: 1, step: 0.01, pct: true },
 ];
@@ -635,6 +718,7 @@ const inspect = {
         ['Awaiting disk flush', b.pendingFlush.length],
       ],
       actions: [['Crash node', () => b.crash()], ['Start node', () => b.start()]],
+      settings: [...brokerSettings, ...queueSettings],
     };
   },
   redis: (sim) => {
@@ -658,6 +742,7 @@ const inspect = {
       ],
       jobs: keys.slice(-20).map((e) => e.value.job),
       actions: [['Crash', () => r.crash()], ['Start', () => r.start()], [toggle(r.partitioned, 'Heal partition', 'Partition'), () => r.setPartitioned(!r.partitioned)]],
+      settings: [...resultSettings, ...redisSettings],
     };
   },
   exchange: (sim, ref) => {
@@ -707,6 +792,7 @@ const inspect = {
       ],
       jobs: msgs.slice(0, 20).map((m) => m.job),
       actions: q.dlq ? [] : [['app.control.revoke(all not started)', () => sim.revoke(notStarted(sim, q.name))]],
+      settings: q.dlq ? [] : queueSettings,
     };
   },
   connection: (sim, ref) => {
@@ -758,6 +844,7 @@ const inspect = {
       ],
       jobs: [...pending.map((e) => e.call.job), ...p.waiting.map((c) => c.job), ...[...p.results.waiting.values()].map((w) => w.job)],
       actions: [['Kill process', () => p.kill()], ['Host lost', () => p.crashHost()], [toggle(p.partitioned, 'Heal partition', 'Partition'), () => p.setPartitioned(!p.partitioned)]],
+      settings: instanceSettings(sim, producerSettings, p),
     };
   },
   worker: (sim, ref) => {
@@ -771,7 +858,7 @@ const inspect = {
         ['Status', wk.status()],
         ['Queues consumed', wk.queues.join(', ') || '<b class="bad">none</b>'],
         ['Concurrency', `${wk.concurrency} (prefork)`],
-        ['Prefetch count', `${wk.prefetchCount || 'unlimited'} = ${sim.cfg.prefetchMultiplier} × ${wk.concurrency}${wk.scheduled.length ? ` + ${wk.scheduled.length} ETA` : ''}${sim.cfg.etaTaskLimit ? ` (cap ${sim.cfg.etaTaskLimit})` : ''}${wk.queues.length > 1 ? `, per queue (${wk.queues.length} consumers)` : ''}`],
+        ['Prefetch count', `${wk.prefetchCount || 'unlimited'} = ${wk.cfg.prefetchMultiplier} × ${wk.concurrency}${wk.scheduled.length ? ` + ${wk.scheduled.length} ETA` : ''}${wk.cfg.etaTaskLimit ? ` (cap ${wk.cfg.etaTaskLimit})` : ''}${wk.queues.length > 1 ? `, per queue (${wk.queues.length} consumers)` : ''}`],
         ['ETA tasks held', wk.scheduled.length],
         ['Acks', wk.acksLate ? 'late (after execution)' : 'early (before execution)'],
         ['Reserved', wk.reserved.length],
@@ -785,9 +872,9 @@ const inspect = {
         ['States lost (backend)', wk.stats.resultLost],
         ['Revoked ids in memory', `${wk.revoked.size}${wk.stateDb ? ' (saved to --statedb on exit)' : ''}`],
       ],
-      knobs: [['Slowdown factor', 'slowFactor', 1, 20, 0.5, (v) => `x${v}`]],
-      target: wk,
+      settings: instanceSettings(sim, [...workerSettings, ...taskCodeSettings], wk),
       actions: [
+        ['Restart all workers (apply settings)', () => sim.rollingRestart()],
         ...[DEFAULT_QUEUE, REPORTS_QUEUE].map((q) => wk.queues.includes(q)
           ? [`cancel_consumer ${q}`, () => wk.cancelConsumer(q)]
           : [`add_consumer ${q}`, () => wk.addConsumer(q)]),
@@ -814,7 +901,7 @@ const inspect = {
         ['Redis connection', ch.backend?.redis.open ? 'open' : 'not open'],
         ['Task', t ? `#${t.req.msg.job.id}` : '-'],
         ['Running for', t?.start != null ? `${(sim.time - t.start).toFixed(1)}s` : '-'],
-        ['Tasks done', `${ch.done}${sim.cfg.maxTasksPerChild ? ` / ${sim.cfg.maxTasksPerChild}` : ''}`],
+        ['Tasks done', `${ch.done}${wk.cfg.maxTasksPerChild ? ` / ${wk.cfg.maxTasksPerChild}` : ''}`],
       ],
       jobs: t ? [t.req.msg.job] : [],
       actions: [['SIGKILL (like OOM)', () => wk.killChild(ch.pid)]],
@@ -854,8 +941,7 @@ const inspect = {
         ['Pool', `${b.inUse} in use / ${b.pool.length} open`],
         ['OperationalError raised', b.stats.errors],
       ],
-      knobs: [['Interval (s)', 'interval', 5, 120, 1, (v) => `${v}s`]],
-      target: b,
+      settings: instanceSettings(sim, beatSettings, b),
       actions: [
         ['Start another beat', () => sim.addBeat()],
         ['Kill process', () => b.kill()],
@@ -877,15 +963,7 @@ const inspect = {
         ['Last decision', a.last],
         ['Pods added / removed / SIGKILLed', `${a.stats.up} / ${a.stats.down} / ${a.stats.killed}`],
       ],
-      knobs: [
-        ['value (messages per replica)', 'value', 1, 100, 1, (v) => v],
-        ['minReplicaCount', 'minReplicas', 1, 8, 1, (v) => v],
-        ['maxReplicaCount', 'maxReplicas', 1, 16, 1, (v) => v],
-        ['Scale-down stabilization (s)', 'downWindow', 0, 300, 15, (v) => `${v}s`],
-        ['terminationGracePeriodSeconds', 'grace', 5, 120, 5, (v) => `${v}s`],
-      ],
-      target: a,
-      actions: [[a.countUnacked ? 'Use protocol amqp (ready only)' : 'Use protocol http (ready + unacked)', () => { a.countUnacked = !a.countUnacked; }]],
+      settings: autoscalerSettings,
     };
   },
   downstream: (sim) => ({
@@ -893,6 +971,7 @@ const inspect = {
     explain: 'Your own dependency (database, HTTP API) that tasks call. Not part of the stack; it is here to create slow or failing work.',
     refs: [],
     rows: [['Active calls', sim.downstream.active], ['Latency', `${sim.cfg.downstreamLatency.toFixed(1)}s`], ['Error rate', `${Math.round(sim.cfg.downstreamErrorRate * 100)}%`]],
+    settings: downstreamSettings,
     actions: [
       ['Outage (90% errors)', () => { sim.cfg.downstreamErrorRate = 0.9; sim.engine.log('error', 'Downstream outage'); }],
       ['Slow (+3s)', () => { sim.cfg.downstreamLatency += 3; sim.engine.log('warn', 'Downstream slowed'); }],
@@ -928,7 +1007,6 @@ export const stack = {
   jobActions(sim, job) {
     return taskId(job) ? [['AsyncResult.revoke()', () => sim.revoke([job])]] : [];
   },
-  globalActions: [['Restart workers (apply settings)', (sim) => sim.rollingRestart()]],
   layout: (sim) => [
     { w: 0.14, items: [...sim.producers, ...sim.beats] },
     { w: 0.4, items: [sim.broker, sim.redis], split: [0.7, 0.3] },
