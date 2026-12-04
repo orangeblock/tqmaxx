@@ -5,14 +5,16 @@ import { REFS } from './refs.js';
 
 const $ = (sel) => document.querySelector(sel);
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+// For text content only (not attributes or <option>): lets long snake_case identifiers wrap after an underscore.
+const prose = (s) => esc(s).replace(/_/g, '_<wbr>');
 
 function refLinks(ids) {
   if (!ids?.length) return '';
   const items = ids.map((id) => {
     const r = REFS[id];
     if (!r) return `<li class="bad">missing ref ${esc(id)}</li>`;
-    if (r.assumption) return `<li class="assumption" title="Not stated in the docs; see docs/semantics.md">${esc(r.title)}</li>`;
-    return `<li><a href="${r.url}" target="_blank" rel="noopener">${esc(r.title)}</a></li>`;
+    if (r.assumption) return `<li class="assumption" title="Not stated in the docs; see docs/semantics.md">${prose(r.title)}</li>`;
+    return `<li><a href="${r.url}" target="_blank" rel="noopener">${prose(r.title)}</a></li>`;
   });
   return `<details class="refs"><summary>Sources (${ids.length})</summary><ul>${items.join('')}</ul></details>`;
 }
@@ -125,7 +127,7 @@ export class UI {
 
   scenarioLoaded(sc) {
     $('#scenarios select').value = sc.id;
-    $('#watch').innerHTML = `<p>${esc(sc.watch)}</p>${refLinks(sc.refs)}`;
+    $('#watch').innerHTML = `<p>${prose(sc.watch)}</p>${refLinks(sc.refs)}`;
     $('#log').innerHTML = '';
     this.syncKnobs();
     this.app.view.selected = null;
@@ -153,18 +155,18 @@ export class UI {
       input = document.createElement('select');
       input.innerHTML = k.options.map(([v, t]) => `<option value="${v}">${t}</option>`).join('');
       input.onchange = () => this.setKnob(k, k.num ? Number(input.value) : input.value);
-      row.innerHTML = `<span><span>${k.label}${ref}</span></span>`;
+      row.innerHTML = `<span><span>${prose(k.label)}${ref}</span></span>`;
     } else if (k.bool) {
       input = document.createElement('input');
       input.type = 'checkbox';
       input.onchange = () => this.setKnob(k, input.checked);
       row.classList.add('bool');
-      row.innerHTML = `<span><span>${k.label}${ref}</span></span>`;
+      row.innerHTML = `<span><span>${prose(k.label)}${ref}</span></span>`;
     } else {
       input = document.createElement('input');
       Object.assign(input, { type: 'range', min: k.min, max: k.max, step: k.step });
       input.oninput = () => this.setKnob(k, Number(input.value));
-      row.innerHTML = `<span><span>${k.label}${ref}</span><output></output></span>`;
+      row.innerHTML = `<span><span>${prose(k.label)}${ref}</span><output></output></span>`;
     }
     row.appendChild(input);
     const entry = { k, input, out: row.querySelector('output') };
@@ -212,7 +214,7 @@ export class UI {
     }
     const info = this.stack.inspect[ref.kind](this.sim, ref);
     if (!info) return this.select(null);
-    el.innerHTML = `<h3>${esc(info.title)}</h3><p class="explain clamp">${esc(info.explain)}</p>
+    el.innerHTML = `<h3>${esc(info.title)}</h3><p class="explain clamp">${prose(info.explain)}</p>
       <button class="link more" hidden>Read more</button>${refLinks(info.refs)}
       <div class="actions"></div><div class="knobs"></div><div class="live"></div>`;
     const explain = el.querySelector('.explain');
@@ -233,7 +235,7 @@ export class UI {
         const d = document.createElement('details');
         d.open = this.openGroups.has(name);
         d.ontoggle = () => (d.open ? this.openGroups.add(name) : this.openGroups.delete(name));
-        d.innerHTML = `<summary>${esc(name)}</summary>`;
+        d.innerHTML = `<summary>${prose(name)}</summary>`;
         if (k.apply) {
           const [label, fn] = k.apply;
           const b = Object.assign(document.createElement('button'), { className: 'apply-all', textContent: label });
@@ -287,7 +289,7 @@ export class UI {
         ['Age', `${(this.sim.time - j.createdAt).toFixed(1)}s`],
         ...(this.stack.jobRows?.(this.sim, j) ?? []),
       ]);
-      html += '<h4>History</h4><ol class="hist">' + j.history.map((h) => `<li><time>${h.t.toFixed(1)}</time>${esc(h.msg)}</li>`).join('') + '</ol>';
+      html += '<h4>History</h4><ol class="hist">' + j.history.map((h) => `<li><time>${h.t.toFixed(1)}</time>${prose(h.msg)}</li>`).join('') + '</ol>';
     } else {
       const info = this.stack.inspect[ref.kind](this.sim, ref);
       if (!info) { live.innerHTML = '<p class="muted">This component has exited.</p>'; return; }
@@ -318,7 +320,7 @@ export class UI {
     const el = $('#log');
     const row = document.createElement('div');
     row.className = `ev ${e.level}`;
-    row.innerHTML = `<time>${e.t.toFixed(1)}s</time>${esc(e.msg)}`;
+    row.innerHTML = `<time>${e.t.toFixed(1)}s</time>${prose(e.msg)}`;
     el.prepend(row);
     while (el.childElementCount > 150) el.lastChild.remove();
   }

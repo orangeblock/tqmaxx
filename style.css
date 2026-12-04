@@ -261,6 +261,5 @@ details.refs summary { cursor: pointer; color: var(--accent); }
 details.refs ul { margin: 4px 0 0; padding-left: 16px; }
 details.refs a { color: var(--accent); }
 details.refs .assumption { color: var(--warn); }
-details.refs .assumption::after { content: ' (assumption)'; color: var(--muted); }
 #inspector code.body { display: block; font-size: 10px; color: var(--muted); word-break: break-all; }
 #inspector table.grid td:last-child { white-space: nowrap; }
