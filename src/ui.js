@@ -131,6 +131,7 @@ export class UI {
     $('#log').innerHTML = '';
     this.syncKnobs();
     this.app.view.selected = null;
+    this.app.view.selectedJob = null;
     this.select(null);
   }
 

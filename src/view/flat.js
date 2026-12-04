@@ -150,6 +150,7 @@ export class FlatView {
     this.tokenHits = [];
     this.connHits = [];
     this.selectedRects = [];
+    this.selectedTokens = [];
     this.ports = new Map();
     this.inner = new Map();
 
@@ -395,9 +396,16 @@ export class FlatView {
 
   // A job with shape 'round' is drawn as a circle (a second task type). Frames without a
   // job use shape 'diamond' or 'dot'.
+  // Every token of the selected message is drawn in a lighter tint of its state colour, and
+  // gets an outline in the selection colour at the end of the frame.
   token(x, y, size, color, job, { hollow = false, ring = null, alpha = 1, shape = null } = {}) {
     const g = this.g;
     const radius = job?.shape === 'round' || shape === 'dot' ? size / 2 : 2;
+    const picked = job && job === this.selectedJob;
+    if (picked) {
+      color = tint(color);
+      this.selectedTokens.push({ x, y, size, radius });
+    }
     g.globalAlpha = alpha;
     g.beginPath();
     if (shape === 'diamond') {
@@ -450,6 +458,14 @@ export class FlatView {
       g.roundRect(r.x - 4, r.y - 4, r.w + 8, r.h + 8, 10);
       g.stroke();
     }
+    // outside the amber redelivered ring, so both stay visible
+    g.lineWidth = 1.5;
+    for (const t of this.selectedTokens) {
+      const pad = 4;
+      g.beginPath();
+      g.roundRect(t.x - t.size / 2 - pad, t.y - t.size / 2 - pad, t.size + pad * 2, t.size + pad * 2, t.radius + pad);
+      g.stroke();
+    }
   }
 
   pick(sx, sy) {
@@ -474,6 +490,7 @@ export class FlatView {
 
   select(ref) {
     this.selected = ref && ref.kind !== 'job' ? ref : null;
+    this.selectedJob = ref?.kind === 'job' ? ref.job : null;
     this.onSelect(ref);
   }
 }
@@ -481,6 +498,15 @@ export class FlatView {
 function portFor(comp, r) {
   if (comp.kind === 'producer' || comp.kind === 'beat') return [r.x + r.w, r.y + r.h / 2];
   return [r.x, r.y + r.h / 2];
+}
+
+// Mixes a #rrggbb colour 55% of the way to white; other colour formats are returned as is.
+function tint(color) {
+  const m = /^#([0-9a-f]{6})$/i.exec(color);
+  if (!m) return color;
+  const n = parseInt(m[1], 16);
+  const mix = (c) => Math.round(c + (255 - c) * 0.55);
+  return `rgb(${mix(n >> 16)}, ${mix((n >> 8) & 255)}, ${mix(n & 255)})`;
 }
 
 function segDist(x, y, [ax, ay], [bx, by]) {
