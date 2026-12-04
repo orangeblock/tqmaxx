@@ -186,10 +186,12 @@ select { background: #202736; color: var(--text); border: 1px solid var(--line);
 body.no-left { grid-template-columns: 0 1fr var(--rw); }
 body.no-right { grid-template-columns: var(--lw) 1fr 0; }
 body.no-left.no-right { grid-template-columns: 0 1fr 0; }
-body.no-left #left, body.no-right #right { display: none; }
+body.no-bottom { grid-template-rows: auto 1fr 0; }
+body.no-left #left, body.no-right #right, body.no-bottom footer { display: none; }
 
-/* Small tabs on each drawer's inner edge, near the top of the canvas just below the zoom
-   buttons; they stay at the window edge when the drawer is closed. */
+/* Small tabs on each drawer's inner edge; they stay at the window edge when the drawer is
+   closed. The side tabs sit just below the zoom buttons, the bottom one near the right,
+   where no column reaches the bottom edge. */
 .edge-toggle {
   grid-row: 2;
   align-self: start;
@@ -204,6 +206,7 @@ body.no-left #left, body.no-right #right { display: none; }
   background: var(--panel);
 }
 .edge-toggle:hover { color: var(--accent); }
+#toggle-bottom { grid-column: 2; justify-self: end; align-self: end; margin: 0 30px 0 0; width: 64px; height: 18px; border-bottom: none; border-radius: 6px 6px 0 0; }
 #toggle-left { grid-column: 2; justify-self: start; border-left: none; border-radius: 0 6px 6px 0; }
 #toggle-right { grid-column: 2; justify-self: end; border-right: none; border-radius: 6px 0 0 6px; }
 #zoom { position: absolute; top: 8px; right: 30px; display: flex; gap: 4px; align-items: center; z-index: 2; }

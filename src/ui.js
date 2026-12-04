@@ -47,6 +47,7 @@ export class UI {
     const drawers = [
       ['#toggle-left', 'no-left', 'scenarios and knobs', '‹', '›'],
       ['#toggle-right', 'no-right', 'inspector and events', '›', '‹'],
+      ['#toggle-bottom', 'no-bottom', 'charts', '▾', '▴'],
     ];
     this.drawers = {};
     for (const [id, cls, what, close, open] of drawers) {
