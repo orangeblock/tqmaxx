@@ -95,7 +95,10 @@ aside {
   flex-direction: column;
   gap: 18px;
 }
-#left { grid-area: left; border-right: 1px solid var(--line); }
+#left { grid-area: left; border-right: 1px solid var(--line); padding: 0; overflow: hidden; }
+/* Scrolled by an inner element without a background, as on the right, so the browser draws
+   the same dark scrollbar on both sides (overlay scrollbars take their shade from the scroller's background). */
+#left .pane-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 18px; }
 #right { grid-area: right; border-left: 1px solid var(--line); padding: 0; gap: 0; overflow: hidden; }
 #right section { padding: 12px; min-height: 0; overflow-y: auto; }
 #right #inspector-pane { flex: 1 1 auto; }
@@ -124,9 +127,11 @@ aside {
 .pk-caret { color: var(--muted); }
 .pk-panel {
   position: absolute; left: 0; right: 0; top: calc(100% + 4px); z-index: 20;
-  max-height: 65vh; overflow-y: auto; padding-bottom: 6px;
+  display: flex; max-height: 65vh; overflow: hidden;
   background: var(--bg); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 8px 24px rgba(0,0,0,.5);
 }
+.pk-panel[hidden] { display: none; }
+.pk-list { flex: 1; min-width: 0; overflow-y: auto; padding-bottom: 6px; }
 .pk-group + .pk-group { border-top: 1px solid var(--line); }
 /* headings stay on screen while their group scrolls */
 .pk-heading {

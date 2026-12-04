@@ -48,14 +48,17 @@ export class UI {
       ['#toggle-left', 'no-left', 'scenarios and knobs', '‹', '›'],
       ['#toggle-right', 'no-right', 'inspector and events', '›', '‹'],
     ];
+    this.drawers = {};
     for (const [id, cls, what, close, open] of drawers) {
       const btn = $(id);
-      btn.onclick = () => {
-        const shown = !document.body.classList.toggle(cls);
+      const set = (shown) => {
+        document.body.classList.toggle(cls, !shown);
         btn.textContent = shown ? close : open;
         btn.title = `${shown ? 'Hide' : 'Show'} ${what}`;
         btn.setAttribute('aria-expanded', shown);
       };
+      btn.onclick = () => set(document.body.classList.contains(cls));
+      this.drawers[cls] = set;
     }
     const key = $('#key-toggle');
     key.onclick = () => {
@@ -128,8 +131,8 @@ export class UI {
     const root = $('#scenarios');
     const groups = [...new Set(st.scenarios.map((sc) => sc.group))];
     root.innerHTML = `<button type="button" class="pk-trigger" aria-haspopup="true" aria-expanded="false"><span class="pk-current"><small></small><span></span></span><span class="pk-caret">▾</span></button>
-      <div class="pk-panel" hidden>${groups.map((g) => `<div class="pk-group" role="group" aria-label="${esc(g)}"><div class="pk-heading">${esc(g)}</div>${st.scenarios.filter((sc) => sc.group === g)
-        .map((sc) => `<button type="button" class="pk-item" data-id="${sc.id}">${esc(sc.name)}</button>`).join('')}</div>`).join('')}</div>`;
+      <div class="pk-panel" hidden><div class="pk-list">${groups.map((g) => `<div class="pk-group" role="group" aria-label="${esc(g)}"><div class="pk-heading">${esc(g)}</div>${st.scenarios.filter((sc) => sc.group === g)
+        .map((sc) => `<button type="button" class="pk-item" data-id="${sc.id}">${esc(sc.name)}</button>`).join('')}</div>`).join('')}</div></div>`;
     const trigger = root.querySelector('.pk-trigger');
     const panel = root.querySelector('.pk-panel');
     const items = [...panel.querySelectorAll('.pk-item')];
@@ -243,6 +246,8 @@ export class UI {
       this.inspectorInputs = [];
       return;
     }
+    // the inspector must be on screen before it is filled: "Read more" measures the text
+    if (document.body.classList.contains('no-right')) this.drawers['no-right'](true);
     this.inspectorInputs = [];
     if (ref.kind === 'job') {
       el.innerHTML = `<h3>Message #${ref.job.id}</h3><div class="actions"></div><div class="live"></div>${messageHtml(ref.job)}`;
