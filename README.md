@@ -1,4 +1,4 @@
-# Task Queue City
+# TQ Maxx
 
 An interactive, browser-based simulation of an asynchronous task queue stack, meant for learning how the parts behave when things go wrong.
 

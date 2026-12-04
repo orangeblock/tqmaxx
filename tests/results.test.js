@@ -150,7 +150,7 @@ test('A21 + A22: a pool process retries its write once a second and waits; a sho
 
 test('A21 + A22: after 20 retries the state is lost; the task ran and its message is acked', () => {
   const { sim, p } = setup({ acksLate: true, downstreamLatency: 1 });
-  sim.rollingRestart(); // acks_late applies to a freshly started worker
+  sim.restartAllWorkers(); // acks_late applies to a freshly started worker
   run(sim, 1);
   const job = p.applyAsync();
   run(sim, 0.5);

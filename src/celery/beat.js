@@ -9,6 +9,7 @@ export class CeleryBeat extends CeleryProducer {
   constructor(sim, name) {
     super(sim, name, 'beat');
     this.cfg.beatInterval = sim.cfg.beatInterval; // its own copy, like the other settings
+    this.cfg.poisonRate = 0; // poison tasks are the web app's traffic, not the schedule's
     // ref: CEL-BEAT-INTERVAL (first run one interval after start, then one interval after the last)
     this.nextRun = sim.engine.time + this.interval;
     this.runs = 0;

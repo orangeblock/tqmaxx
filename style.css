@@ -102,6 +102,17 @@ aside {
 /* the event log keeps its own fixed share so selecting a component never pushes it away */
 #right #events-pane { flex: 0 0 38%; display: flex; flex-direction: column; border-top: 1px solid var(--line); overflow: hidden; }
 
+#about { position: relative; margin: 0; color: var(--muted); text-align: justify; hyphens: auto; }
+#about .stack { color: var(--text); text-decoration: underline dotted; text-underline-offset: 3px; cursor: help; }
+/* no `top`, so the box sits under the line holding the trigger while spanning the panel width */
+#stack-box {
+  display: none; position: absolute; left: 0; right: 0; z-index: 10;
+  padding: 8px 10px; text-align: center;
+  background: var(--bg); border: 1px solid var(--line); border-radius: 6px;
+  box-shadow: 0 8px 24px rgba(0,0,0,.4);
+}
+#stack-box span { display: block; }
+#about .stack:hover #stack-box, #about .stack:focus #stack-box { display: block; }
 #scenarios select { width: 100%; padding: 5px; }
 .card { margin-top: 10px; padding: 10px; border: 1px solid var(--line); border-radius: 6px; background: #111620; }
 .card p { margin: 0; color: var(--muted); }

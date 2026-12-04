@@ -195,3 +195,13 @@ test('KEDA-RESTORE-REPLICAS + HPA-SYNC: the HPA overrides a manual worker count;
   run(sim, 16); // its first check is 15 s after it is created
   assert.equal(sim.autoscaler.replicas, 1);
 });
+
+test('A30: a revoke does not reach a worker partitioned from the broker', () => {
+  const { sim, p } = setup({}, 2);
+  const job = p.applyAsync();
+  run(sim, 0.2);
+  sim.workers[0].setPartitioned(true);
+  sim.revoke([job]);
+  assert.ok(!sim.workers[0].revoked.has(taskId(job)));
+  assert.ok(sim.workers[1].revoked.has(taskId(job)));
+});

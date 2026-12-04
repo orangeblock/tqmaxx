@@ -173,3 +173,14 @@ test('CEL-RECONNECT: worker gives up after broker_connection_max_retries', () =>
   run(sim, 30);
   assert.equal(worker(sim).process, 'dead');
 });
+
+test('A33: a warm shutdown cancels the consumers, so no new deliveries arrive while tasks finish', () => {
+  const sim = setup({ prefetchMultiplier: 4 }, 4); // 2 executing, 2 reserved, room for 6 more
+  const w = worker(sim);
+  w.warmShutdown();
+  run(sim, 0.5);
+  publish(sim, 3);
+  run(sim, 1);
+  assert.equal(w.reserved.length, 2);
+  assert.equal(queue(sim).ready.length, 3);
+});

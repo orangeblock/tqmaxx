@@ -130,7 +130,7 @@ test('CEL-RETRY-BACKOFF: jitter makes each delay a random value below the backof
 
 test('A15: with acks_late the original message is acked when the task retries', () => {
   const { sim, p, w } = setup({ onTaskError: 'retry', defaultRetryDelay: 30, acksLate: true, downstreamErrorRate: 1 });
-  sim.rollingRestart();
+  sim.restartAllWorkers();
   run(sim, 1);
   p.applyAsync();
   run(sim, 2);
@@ -147,4 +147,15 @@ test('CEL-RETRY-ON-WORKER-LOST: a killed process retries the task instead of fai
   assert.equal(job.fate, 'FAILURE');
   assert.equal(sim.engine.counts.retried, 2);
   assert.equal(sim.engine.counts.requeued || 0, 0);
+});
+
+test('A15: when the retry message cannot be sent, FAILURE replaces the RETRY state', async () => {
+  const { metaKey, taskId } = await import('../src/celery/backend.js');
+  const { sim, p } = setup({ onTaskError: 'retry', taskErrorRate: 1, taskTime: 0, downstreamLatency: 2, defaultRetryDelay: 5 });
+  const job = p.applyAsync();
+  run(sim, 1);
+  sim.broker.crash(); // the task is running; its retry publish will be refused
+  run(sim, 5);
+  assert.equal(job.fate, 'FAILURE');
+  assert.equal(sim.redis.peek(metaKey(taskId(job)))?.status, 'FAILURE');
 });

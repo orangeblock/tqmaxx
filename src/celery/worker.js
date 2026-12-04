@@ -134,8 +134,9 @@ export class CeleryWorker extends AmqpClient {
     }
   }
 
+  // Control commands travel over the broker, so a partitioned worker does not get them. ref: A30
   get answersControl() {
-    return this.process === 'running' && this.connected && !this.shutdown;
+    return this.process === 'running' && this.connected && !this.partitioned && !this.shutdown;
   }
 
   // celery control add_consumer / cancel_consumer: change the consumed queues at runtime.
@@ -470,10 +471,12 @@ export class CeleryWorker extends AmqpClient {
     job.fate = 'RETRY';
     this.engine.jobLog(job, `${why}: retry ${retries + 1}/${c.maxRetries < 0 ? '∞' : c.maxRetries} in ${delay.toFixed(1)}s (state RETRY)`);
     this.publisher.send(job, message, { queue, exchange: queue, routingKey: queue }, {
-      onFail: () => {
+      // the publish error is raised from the task, so FAILURE replaces the RETRY state (ref: A15)
+      onFail: (call, reason) => {
         job.fate = 'FAILURE';
         this.engine.count('failed');
         this.engine.jobLog(job, 'FAILURE: the retry message could not be sent');
+        this.mainWrite(job, 'FAILURE', { exc: 'OperationalError', msg: reason });
       },
     });
     if (this.acksLate) this.settle(req, 'ack');
@@ -606,6 +609,8 @@ export class CeleryWorker extends AmqpClient {
     this.shutdown = 'warm';
     this.restartInPlace = restart;
     this.engine.log('info', `${this.name}: warm shutdown, finishing executing tasks`);
+    // stop consuming first, so no new deliveries arrive while tasks finish (ref: A33, RMQ-CANCEL)
+    if (this.connected) for (const q of this.queues) this.conn.send('client', { type: 'cancel', queue: q });
     if (this.children.every((ch) => !ch.task)) this.exit('warm shutdown complete');
   }
 

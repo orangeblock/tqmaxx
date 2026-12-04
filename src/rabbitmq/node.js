@@ -126,7 +126,7 @@ export class RabbitNode {
         return this.consume(conn, f);
       case 'cancel':
         return this.cancel(conn, f.queue);
-      // basic.qos updates the limit of the channel's consumers (ref: RMQ-PREFETCH, CEL-ETA-PREFETCH)
+      // basic.qos updates the limit of the channel's existing consumers (ref: RMQ-PREFETCH, CEL-ETA-PREFETCH, A27)
       case 'qos':
         for (const q of this.queues.values()) {
           for (const c of q.consumers) if (c.conn === conn) c.prefetch = f.prefetch;

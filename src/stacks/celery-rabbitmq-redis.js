@@ -153,7 +153,7 @@ function build(sim) {
   };
   // Settings such as concurrency and prefetch only apply to a freshly started worker.
   // Each replacement starts with the settings of the worker it replaces.
-  sim.rollingRestart = () => {
+  sim.restartAllWorkers = () => {
     const active = sim.workers.filter((w) => !w.shutdown);
     active.forEach((w) => w.warmShutdown());
     active.forEach((w) => sim.addWorker(w.cfg));
@@ -245,7 +245,7 @@ const scenarios = [
   {
     id: 'hol',
     name: 'Prefetch: tasks stuck behind a slow worker',
-    watch: 'worker-1 is 10x slower (say, a noisy neighbour). It still reserves 8 messages, which wait behind its slow processes while worker-2 goes idle once the queue is empty. Fix from the optimizing guide: task_acks_late=True with worker_prefetch_multiplier=1 reserves only one task per process. Change both in the worker inspector, then press "Restart all workers" there.',
+    watch: 'worker-1 is 10x slower (say, a noisy neighbour). It still reserves 8 messages, which wait behind its slow processes while worker-2 goes idle once the queue is empty. Fix from the optimizing guide: task_acks_late=True with worker_prefetch_multiplier=1 reserves only one task per process. Change both in a worker inspector, press "Apply to all workers", then "Restart all workers".',
     cfg: { publishRate: 2 },
     refs: ['CEL-PREFETCH', 'CEL-RESERVED', 'CEL-ACK-LATE'],
     setup: (sim) => { w(sim, 0).cfg.slowFactor = 10; },
@@ -272,7 +272,7 @@ const scenarios = [
   {
     id: 'time-limit',
     name: 'Hard time limit vs slow downstream',
-    watch: 'At t=6s the downstream API slows to 6s per call, but task_time_limit is 5s. Each task hits the hard limit, its pool process is killed and replaced (respawn churn), and the task ends in FAILURE. The soft limit (4s) would raise first if set below the hard one: set it to see SoftTimeLimitExceeded instead.',
+    watch: 'At t=6s the downstream API slows to 6s per call, but task_time_limit is 5s. Each task hits the hard limit, its pool process is killed and replaced (respawn churn), and the task ends in FAILURE. Set task_soft_time_limit below 5s (say 4s) and the soft limit raises first: the task gets SoftTimeLimitExceeded and its process survives.',
     cfg: { hardTimeLimit: 5 },
     refs: ['CEL-TIME-LIMITS', 'CEL-ACK-ON-FAILURE', 'A8'],
     setup: (sim) => at(sim, 6, () => { sim.cfg.downstreamLatency = 6; sim.engine.log('warn', 'Downstream latency now 6s'); }),
@@ -280,7 +280,7 @@ const scenarios = [
   {
     id: 'shutdown',
     name: 'Warm vs cold shutdown',
-    watch: 'At t=8s worker-1 gets TERM (warm shutdown): it stops starting tasks, finishes the executing ones, then exits; its reserved messages are requeued when the connection closes. At t=10s worker-2 gets QUIT (cold shutdown): executing tasks are stopped at once. With default early ack, those tasks are lost. Replacement workers start at t=16s.',
+    watch: 'At t=8s worker-1 gets TERM (warm shutdown): it stops consuming and starting tasks, finishes the executing ones, then exits; its reserved messages are requeued when the connection closes. At t=10s worker-2 gets QUIT (cold shutdown): executing tasks are stopped at once. With default early ack, those tasks are lost. Replacement workers start at t=16s.',
     cfg: { taskTime: 3, publishRate: 1 },
     refs: ['CEL-WARM-SHUTDOWN', 'CEL-COLD-SHUTDOWN', 'RMQ-AUTO-REQUEUE', 'A7'],
     setup: (sim) => {
@@ -405,7 +405,7 @@ const scenarios = [
   {
     id: 'redis-crash',
     name: 'Redis restart loses results (default RDB)',
-    watch: 'Callers check results 8s after sending. Redis crashes at t=15s and restarts at t=22s. By default it saves an RDB snapshot only after 300s with 100+ changes, so nothing is on disk yet: every stored result is gone. Pool processes writing during the outage retry once a second (20 times) and succeed after the restart. Callers already in get() reconnect, resubscribe and read their key again: those whose result was lost see PENDING and wait forever (get() has no timeout by default), for tasks that already ran. Switch persistence to AOF to lose only the last second.',
+    watch: 'Callers check results 8s after sending. Redis crashes at t=15s and restarts at t=22s. Its default save points are 3600s with 1+ change, 300s with 100+ and 60s with 10000+, so no snapshot has been taken yet: every stored result is gone. Pool processes writing during the outage retry once a second (20 times) and succeed after the restart. Callers already in get() reconnect, resubscribe and read their key again: those whose result was lost see PENDING and wait forever (get() has no timeout by default), for tasks that already ran. Switch persistence to AOF to lose only the last second.',
     cfg: { resultGet: 'get', getDelay: 8 },
     refs: ['REDIS-RDB', 'REDIS-AOF', 'CEL-REDIS-RETRY-POLICY', 'CEL-GET', 'CEL-PENDING', 'REDIS-PUBSUB', 'A20', 'A21', 'A25'],
     setup: (sim) => {
@@ -437,7 +437,7 @@ const scenarios = [
   {
     id: 'ignore-result',
     name: 'ignore_result',
-    watch: 'task_ignore_result is on: workers write no states at all, so Redis stays empty and tasks finish without a round trip to it. get() returns None at once. Turn on task_store_errors_even_if_ignored to keep failures only.',
+    watch: 'task_ignore_result is on: workers write no states at all, so Redis stays empty and tasks finish without a round trip to it. get() returns None at once, because the app\'s task has ignore_result set too; a caller that did not know the worker ignores results would wait until its timeout. Turn on task_store_errors_even_if_ignored to keep failures only.',
     cfg: { ignoreResult: true, resultGet: 'get', taskErrorRate: 0.1 },
     refs: ['CEL-IGNORE-RESULT', 'CEL-GET'],
   },
@@ -458,7 +458,7 @@ const scenarios = [
   {
     id: 'unconsumed-queue',
     name: 'Routed to a queue no worker consumes',
-    watch: 'task_routes sends reports to queue "reports", but the workers were started without -Q, so they consume only "celery". Reports pile up in "reports" with no consumer, and nothing errors: apply_async succeeded. In the worker inspector, set "Workers consume" to both queues and press "Restart all workers".',
+    watch: 'task_routes sends reports to queue "reports", but the workers were started without -Q, so they consume only "celery". Reports pile up in "reports" with no consumer, and nothing errors: apply_async succeeded. In the worker inspector, set "Consumes" to -Q celery,reports, press "Apply to all workers", then "Restart all workers".',
     cfg: { reportShare: 0.15, publishRate: 1.5, reportRoute: 'reports' },
     refs: ['CEL-TASK-ROUTES', 'CEL-WORKER-QUEUES', 'CEL-AUTO-QUEUE'],
   },
@@ -472,7 +472,7 @@ const scenarios = [
   {
     id: 'priority',
     name: 'Priorities and prefetch',
-    watch: 'The queue is declared with x-max-priority 10 (task_queue_max_priority) and quick tasks are sent with priority 9, reports with 0. At t=5s traffic doubles and a backlog forms; quick tasks jump ahead of reports in the queue. But each worker has already prefetched 8 messages in arrival order, so a new urgent task still waits behind them. Set worker_prefetch_multiplier to 1, turn on task_acks_late and restart workers, as the docs advise.',
+    watch: 'The queue is declared with x-max-priority 10 (task_queue_max_priority) and quick tasks are sent with priority 9, reports with 0. At t=5s traffic doubles and a backlog forms; quick tasks jump ahead of reports in the queue. But each worker has already prefetched 8 messages in arrival order, so a new urgent task still waits behind them. The docs advise worker_prefetch_multiplier=1 for priorities; with task_acks_late too, each process holds only its current task. Change both, "Apply to all workers", then "Restart all workers".',
     cfg: { reportShare: 0.15, publishRate: 1.8, maxPriority: 10, processPriority: 9, reportPriority: 0 },
     refs: ['CEL-PRIORITY', 'RMQ-PRIORITY', 'CEL-PREFETCH'],
     setup: (sim) => at(sim, 5, () => sim.spike(2, 30)),
@@ -496,7 +496,7 @@ const scenarios = [
   {
     id: 'reject',
     name: 'Reject(requeue=False) into a dead-letter queue',
-    watch: '10% of tasks fail, and the task code raises Reject(exc, requeue=False). With task_acks_late the worker rejects the message instead of acking it, so RabbitMQ dead-letters it into "dead-letters" (x-death reason rejected), where someone can inspect or replay it. The result is still stored as FAILURE. Turn off acks_late and restart workers: the message was acked before the task ran, so nothing reaches the dead-letter queue.',
+    watch: '10% of tasks fail, and the task code raises Reject(exc, requeue=False). With task_acks_late the worker rejects the message instead of acking it, so RabbitMQ dead-letters it into "dead-letters" (x-death reason rejected), where someone can inspect or replay it. The result is still stored as FAILURE. Turn off acks_late ("Apply to all workers", then "Restart all workers"): the message was acked before the task ran, so nothing reaches the dead-letter queue.',
     cfg: { acksLate: true, onTaskError: 'reject', taskErrorRate: 0.1, deadLetter: true },
     refs: ['CEL-REJECT', 'RMQ-DLX', 'RMQ-NACK', 'CEL-ACK-LATE'],
   },
@@ -912,7 +912,7 @@ const inspect = {
         ...[DEFAULT_QUEUE, REPORTS_QUEUE].map((q) => wk.queues.includes(q)
           ? [`cancel_consumer ${q}`, () => wk.cancelConsumer(q), 'Consumers']
           : [`add_consumer ${q}`, () => wk.addConsumer(q), 'Consumers']),
-        ['Restart all workers (apply settings)', () => sim.rollingRestart(), 'Lifecycle'],
+        ['Restart all workers (apply settings)', () => sim.restartAllWorkers(), 'Lifecycle'],
         ['Restart in place', () => wk.warmShutdown({ restart: true }), 'Lifecycle'],
         ['Warm shutdown (TERM)', () => wk.warmShutdown(), 'Lifecycle'],
         ['Cold shutdown (QUIT)', () => wk.coldShutdown(), 'Lifecycle'],

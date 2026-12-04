@@ -287,7 +287,7 @@ test('A30: a runtime queue change survives a reconnect but not a restart; it nee
   assert.ok(w.connected);
   assert.equal(q(sim, 'reports').consumers.length, 1);
 
-  sim.rollingRestart();
+  sim.restartAllWorkers();
   run(sim, 2);
   const fresh = sim.workers.find((x) => !x.shutdown);
   assert.deepEqual(fresh.queues, ['celery']);

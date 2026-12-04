@@ -45,7 +45,8 @@ export class Autoscaler {
   measure() {
     const q = this.sim.broker.queues.get(this.queue);
     if (!this.sim.broker.up || !q) return null;
-    const unacked = q.consumers.reduce((a, c) => a + c.unacked, 0);
+    // unacked counts every delivery from the queue not yet acked, including ones held by a cancelled consumer
+    const unacked = [...this.sim.broker.conns].reduce((a, c) => a + [...c.chan.unacked.values()].filter((e) => e.q === q).length, 0);
     return q.ready.length + (this.countUnacked ? unacked : 0);
   }
 

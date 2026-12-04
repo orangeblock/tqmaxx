@@ -27,7 +27,7 @@ test('CEL-CONCURRENCY: a setting changed on one worker applies to that worker on
 test('a rolling restart starts each replacement with the settings of the worker it replaces', () => {
   const { sim, w1 } = twoWorkers();
   w1.cfg.concurrency = 3;
-  sim.rollingRestart();
+  sim.restartAllWorkers();
   run(sim, 3);
   assert.deepEqual(sim.workers.filter((w) => !w.shutdown).map((w) => w.concurrency), [3, 2]);
 });
