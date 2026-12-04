@@ -1,4 +1,4 @@
-// Phase 3: Celery producer (apply_async), connection pool, publish retry, confirms.
+// Celery producer (apply_async), connection pool, publish retry, confirms.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';

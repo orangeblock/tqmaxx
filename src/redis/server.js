@@ -20,7 +20,7 @@ export class RedisServer {
     this.lastSave = 0;
     this.dirty = 0; // changes since the last save
     this.stats = { commands: 0, published: 0, delivered: 0, expired: 0, saves: 0 };
-    this.engine.onTick(() => this.expireKeys());
+    this.engine.every(0.1, () => this.expireKeys()); // ref: REDIS-EXPIRE (active expiry runs 10 times a second)
     this.engine.every(1, () => this.persist()); // ref: REDIS-AOF (appendfsync everysec)
   }
 

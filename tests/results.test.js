@@ -1,4 +1,4 @@
-// Phase 5: Redis result backend, task states, AsyncResult.get(), Redis persistence.
+// Redis result backend, task states, AsyncResult.get(), Redis persistence.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';

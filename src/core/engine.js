@@ -54,8 +54,9 @@ export class Engine {
   }
 
   // Called every step with dt, for things that are continuous rather than event-driven.
-  onTick(fn) {
-    this.tickers.push(fn);
+  // A ticker whose owner has been removed from the sim is dropped.
+  onTick(fn, owner = null) {
+    this.tickers.push({ fn, owner });
   }
 
   count(key, n = 1) {
@@ -101,6 +102,7 @@ export class Engine {
       if (!t.cancelled) t.fn();
     }
     this.time = end;
-    for (const fn of this.tickers) fn(dt);
+    if (this.tickers.some((t) => t.owner?.removed)) this.tickers = this.tickers.filter((t) => !t.owner?.removed);
+    for (const t of this.tickers) t.fn(dt);
   }
 }

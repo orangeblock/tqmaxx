@@ -36,7 +36,7 @@ export class CeleryWorker extends AmqpClient {
     this.backend = new ResultBackend(this, 'main'); // ref: A23
     this.lastBackendError = -Infinity;
     this.startPool();
-    this.engine.onTick(() => this.publisher.tick());
+    this.engine.onTick(() => this.publisher.tick(), this);
   }
 
   // App behaviour: a slow host (noisy neighbour) multiplies task work time.
@@ -433,7 +433,7 @@ export class CeleryWorker extends AmqpClient {
     this.replace(child);
   }
 
-  // What the task code does on an exception: app behaviour (see semantics.md).
+  // What the task code does on an exception (app behaviour).
   // ref: CEL-RETRY, CEL-AUTORETRY, CEL-RETRY-BACKOFF, A17
   retryOnError(req) {
     const c = this.cfg;

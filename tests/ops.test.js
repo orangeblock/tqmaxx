@@ -1,4 +1,4 @@
-// Phase 7: revoke (mingle, --statedb), celery beat, queue-length autoscaling (KEDA + HPA).
+// Revoke (mingle, --statedb), celery beat, queue-length autoscaling (KEDA + HPA).
 
 import test from 'node:test';
 import assert from 'node:assert/strict';

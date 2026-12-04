@@ -113,7 +113,33 @@ aside {
 }
 #stack-box span { display: block; }
 #about .stack:hover #stack-box, #about .stack:focus #stack-box { display: block; }
-#scenarios select { width: 100%; padding: 5px; }
+#scenarios { position: relative; }
+.pk-trigger {
+  width: 100%; display: flex; align-items: center; gap: 8px; padding: 6px 10px; text-align: left;
+  font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; cursor: pointer;
+}
+.pk-trigger:hover, .pk-trigger[aria-expanded="true"] { border-color: var(--accent); }
+.pk-current { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+.pk-current small { font-size: 10px; letter-spacing: .08em; text-transform: uppercase; color: var(--accent); }
+.pk-caret { color: var(--muted); }
+.pk-panel {
+  position: absolute; left: 0; right: 0; top: calc(100% + 4px); z-index: 20;
+  max-height: 65vh; overflow-y: auto; padding-bottom: 6px;
+  background: var(--bg); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 8px 24px rgba(0,0,0,.5);
+}
+.pk-group + .pk-group { border-top: 1px solid var(--line); }
+/* headings stay on screen while their group scrolls */
+.pk-heading {
+  position: sticky; top: 0; padding: 8px 10px 4px;
+  font-size: 10.5px; font-weight: 700; letter-spacing: .1em; text-transform: uppercase; color: var(--accent);
+  background: var(--bg);
+}
+.pk-item {
+  display: block; width: 100%; padding: 4px 10px 4px 20px; text-align: left;
+  font: inherit; color: var(--text); background: none; border: 0; border-left: 2px solid transparent; cursor: pointer;
+}
+.pk-item:hover, .pk-item:focus-visible { background: #1c2330; outline: none; }
+.pk-item.current { border-left-color: var(--accent); color: var(--accent); background: #131b26; }
 .card { margin-top: 10px; padding: 10px; border: 1px solid var(--line); border-radius: 6px; background: #111620; }
 .card p { margin: 0; color: var(--muted); }
 

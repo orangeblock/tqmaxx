@@ -13,7 +13,7 @@ function refLinks(ids) {
   const items = ids.map((id) => {
     const r = REFS[id];
     if (!r) return `<li class="bad">missing ref ${esc(id)}</li>`;
-    if (r.assumption) return `<li class="assumption" title="Not stated in the docs; see docs/semantics.md">${prose(r.title)}</li>`;
+    if (r.assumption) return `<li class="assumption" title="Not stated in the docs: an assumption">${prose(r.title)}</li>`;
     return `<li><a href="${r.url}" target="_blank" rel="noopener">${prose(r.title)}</a></li>`;
   });
   return `<details class="refs"><summary>Sources (${ids.length})</summary><ul>${items.join('')}</ul></details>`;
@@ -117,16 +117,53 @@ export class UI {
 
   stackLoaded() {
     const st = this.stack;
-    const select = document.createElement('select');
-    select.innerHTML = st.scenarios.map((sc) => `<option value="${sc.id}">${esc(sc.name)}</option>`).join('');
-    select.onchange = () => this.app.loadScenario(st.scenarios.find((sc) => sc.id === select.value));
-    $('#scenarios').replaceChildren(select);
+    this.buildScenarioPicker();
     this.buildKnobs();
     this.buildCharts();
   }
 
+  // A dropdown listing the scenarios under their group headings.
+  buildScenarioPicker() {
+    const st = this.stack;
+    const root = $('#scenarios');
+    const groups = [...new Set(st.scenarios.map((sc) => sc.group))];
+    root.innerHTML = `<button type="button" class="pk-trigger" aria-haspopup="true" aria-expanded="false"><span class="pk-current"><small></small><span></span></span><span class="pk-caret">▾</span></button>
+      <div class="pk-panel" hidden>${groups.map((g) => `<div class="pk-group" role="group" aria-label="${esc(g)}"><div class="pk-heading">${esc(g)}</div>${st.scenarios.filter((sc) => sc.group === g)
+        .map((sc) => `<button type="button" class="pk-item" data-id="${sc.id}">${esc(sc.name)}</button>`).join('')}</div>`).join('')}</div>`;
+    const trigger = root.querySelector('.pk-trigger');
+    const panel = root.querySelector('.pk-panel');
+    const items = [...panel.querySelectorAll('.pk-item')];
+    const open = (on) => {
+      panel.hidden = !on;
+      trigger.setAttribute('aria-expanded', on);
+      if (on) (panel.querySelector('.pk-item.current') ?? items[0]).focus();
+    };
+    trigger.onclick = () => open(panel.hidden);
+    panel.onclick = (e) => {
+      const item = e.target.closest('.pk-item');
+      if (!item) return;
+      open(false);
+      trigger.focus();
+      this.app.loadScenario(st.scenarios.find((sc) => sc.id === item.dataset.id));
+    };
+    panel.onkeydown = (e) => {
+      const i = items.indexOf(document.activeElement);
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        items[(i + (e.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length].focus();
+      } else if (e.key === 'Escape') {
+        open(false);
+        trigger.focus();
+      }
+    };
+    document.addEventListener('click', (e) => { if (!root.contains(e.target)) open(false); });
+  }
+
   scenarioLoaded(sc) {
-    $('#scenarios select').value = sc.id;
+    const root = $('#scenarios');
+    root.querySelector('.pk-current small').textContent = sc.group;
+    root.querySelector('.pk-current span').textContent = sc.name;
+    for (const item of root.querySelectorAll('.pk-item')) item.classList.toggle('current', item.dataset.id === sc.id);
     $('#watch').innerHTML = `<p>${prose(sc.watch)}</p>${refLinks(sc.refs)}`;
     $('#log').innerHTML = '';
     this.syncKnobs();

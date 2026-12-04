@@ -1,4 +1,4 @@
-// Stack preset: Celery 5.7 + RabbitMQ 4.4 + Redis 8 (see docs/PLAN.md).
+// Stack preset: Celery 5.7 + RabbitMQ 4.4 + Redis 8.
 // Celery producers (apply_async) -> RabbitMQ node -> Celery workers, with task states
 // written to a Redis result backend and read back by AsyncResult.get().
 
@@ -146,6 +146,36 @@ function build(sim) {
     sim.workers = sim.workers.filter((x) => x !== w);
     sim.engine.log('info', `${w.name} exited`);
   };
+  // Pod deletion: SIGTERM (Celery's warm shutdown), then SIGKILL if it is still running when
+  // the grace period ends. ref: K8S-TERMINATION, CEL-WARM-SHUTDOWN, CEL-KILL
+  sim.terminatePod = (w, onKill) => {
+    const grace = sim.cfg.terminationGrace;
+    w.warmShutdown();
+    sim.engine.after(grace, () => {
+      if (w.removed || w.process !== 'running') return;
+      onKill?.();
+      sim.engine.log('error', `${w.name} still busy after the ${grace}s grace period, SIGKILL`);
+      w.removed = true;
+      w.kill();
+      sim.removeWorker(w);
+    });
+  };
+  // A new worker pod connects once it has been scheduled and started. ref: A32
+  sim.podsStarting = 0;
+  sim.startPod = (from) => {
+    sim.podsStarting++;
+    sim.engine.after(sim.cfg.podStartDelay, () => {
+      sim.podsStarting--;
+      sim.addWorker(from);
+    });
+  };
+  // kubectl delete pod: the ReplicaSet creates a replacement. ref: K8S-REPLICASET
+  sim.deletePod = (w) => {
+    if (w.shutdown || w.process !== 'running') return;
+    sim.engine.log('warn', `pod ${w.name} deleted; ReplicaSet starts a replacement`);
+    sim.terminatePod(w);
+    sim.startPod(w.cfg);
+  };
   sim.setWorkerCount = (n) => {
     const active = sim.workers.filter((w) => !w.shutdown);
     for (let i = active.length; i < n; i++) sim.addWorker();
@@ -205,7 +235,7 @@ const notStarted = (sim, queue = null) => [
 ];
 const w = (sim, i) => sim.workers[i];
 
-const scenarios = [
+const allScenarios = [
   {
     id: 'steady',
     name: 'Steady state',
@@ -303,7 +333,7 @@ const scenarios = [
   {
     id: 'broker-crash-confirms',
     name: 'Broker crash (confirm_publish on)',
-    watch: 'Same crash with broker_transport_options = {"confirm_publish": True}. Each apply_async now waits for the broker\'s confirm, which comes only after the disk write, so a call takes a network round trip plus the flush and holds its pool connection meanwhile. Messages lost in the crash were never confirmed: their calls see the connection drop, retry, and raise OperationalError. Nothing is lost silently.',
+    watch: 'Same crash with broker_transport_options = {"confirm_publish": True}. Each apply_async now waits for the broker\'s confirm, which comes only after the disk write, so a call takes a network round trip plus the flush and holds its pool connection meanwhile. Messages lost in the crash were never confirmed: their calls see the connection drop, retry, and raise OperationalError. Nothing is lost silently, but the guarantee is at-least-once: a publish whose confirm is lost is sent again, so a task can be queued twice.',
     cfg: { publishRate: 5, confirms: true },
     refs: ['KOMBU-CONFIRM-PUBLISH', 'RMQ-CONFIRM-WHEN', 'RMQ-CONFIRM-GUARANTEE', 'CEL-POOL', 'KOMBU-ENSURE', 'CEL-PUBLISH-ERROR', 'A2', 'A13'],
     setup: (sim) => {
@@ -391,9 +421,9 @@ const scenarios = [
   {
     id: 'results',
     name: 'Results: get() via the Redis backend',
-    watch: 'Every request now calls AsyncResult.get() after apply_async, and task_track_started is on. The pool process writes each state to Redis (key celery-task-meta-<id>, TTL result_expires = 1 day) and publishes it on a channel of the same name. get() subscribes to that channel, then reads the key once, so it catches a result written before it subscribed. PENDING is never written: it is what any unknown id looks like. Keys pile up in Redis until they expire. Click a message to see its stored state.',
+    watch: 'Every request now calls AsyncResult.get() after apply_async, and task_track_started is on. The pool process writes each state to Redis (key celery-task-meta-<id>, TTL result_expires = 1 day) and publishes it on a channel of the same name. get() subscribes to that channel, then reads the key once, so it catches a result written before it subscribed. PENDING is never written: it is what any unknown id looks like. Keys pile up in Redis until they expire. Click a message to see its stored state. In the Redis inspector, turn on task_ignore_result: workers then write nothing, and get() returns None at once because the app\'s task ignores results too. task_store_errors_even_if_ignored keeps failures only.',
     cfg: { resultGet: 'get', trackStarted: true },
-    refs: ['CEL-RESULT-KEY', 'CEL-STATES', 'CEL-PENDING', 'CEL-TRACK-STARTED', 'CEL-GET', 'CEL-RESULT-EXPIRES', 'REDIS-PUBSUB', 'A20', 'A23'],
+    refs: ['CEL-RESULT-KEY', 'CEL-STATES', 'CEL-PENDING', 'CEL-TRACK-STARTED', 'CEL-GET', 'CEL-RESULT-EXPIRES', 'CEL-IGNORE-RESULT', 'REDIS-PUBSUB', 'A20', 'A23'],
   },
   {
     id: 'result-expired',
@@ -435,13 +465,6 @@ const scenarios = [
     },
   },
   {
-    id: 'ignore-result',
-    name: 'ignore_result',
-    watch: 'task_ignore_result is on: workers write no states at all, so Redis stays empty and tasks finish without a round trip to it. get() returns None at once, because the app\'s task has ignore_result set too; a caller that did not know the worker ignores results would wait until its timeout. Turn on task_store_errors_even_if_ignored to keep failures only.',
-    cfg: { ignoreResult: true, resultGet: 'get', taskErrorRate: 0.1 },
-    refs: ['CEL-IGNORE-RESULT', 'CEL-GET'],
-  },
-  {
     id: 'shared-queue',
     name: 'Slow reports starve quick tasks (one queue)',
     watch: 'Every call is either a quick task (squares, ~1s) or a slow report (circles, ~8s, 15% of calls). Both go to the default queue "celery", so all workers take both. Whenever all four pool processes run reports, quick tasks wait, and each worker also prefetches 4 x 2 messages that sit behind its reports. Compare the latency of the two task types in the header. The next scenario routes reports to their own queue.',
@@ -451,9 +474,9 @@ const scenarios = [
   {
     id: 'split-queues',
     name: 'Reports routed to their own queue',
-    watch: 'Same traffic. task_routes sends app.tasks.report to queue "reports" (created on first use with a direct exchange of the same name), worker-1 runs with -Q reports and worker-2 with the default queue. Quick tasks no longer wait behind reports; reports queue up only behind each other. If worker-1 dies, nobody consumes "reports" until it is back.',
+    watch: 'Same traffic. task_routes sends app.tasks.report to queue "reports" (created on first use with a direct exchange of the same name), worker-1 runs with -Q reports and worker-2 with the default queue. Quick tasks no longer wait behind reports; reports queue up only behind each other. If worker-1 dies, nobody consumes "reports" until it is back. A worker started with -Q celery,reports has one consumer per queue, and on RabbitMQ 4.x the prefetch limit applies to each consumer, so it can hold twice as many unacked messages as worker_prefetch_multiplier suggests.',
     cfg: { reportShare: 0.15, publishRate: 1.5, reportRoute: 'reports', workerQueues: 'dedicated' },
-    refs: ['CEL-TASK-ROUTES', 'CEL-AUTO-QUEUE', 'CEL-WORKER-QUEUES', 'CEL-DECLARE', 'A26'],
+    refs: ['CEL-TASK-ROUTES', 'CEL-AUTO-QUEUE', 'CEL-WORKER-QUEUES', 'CEL-DECLARE', 'A26', 'A27'],
   },
   {
     id: 'unconsumed-queue',
@@ -461,13 +484,6 @@ const scenarios = [
     watch: 'task_routes sends reports to queue "reports", but the workers were started without -Q, so they consume only "celery". Reports pile up in "reports" with no consumer, and nothing errors: apply_async succeeded. In the worker inspector, set "Consumes" to -Q celery,reports, press "Apply to all workers", then "Restart all workers".',
     cfg: { reportShare: 0.15, publishRate: 1.5, reportRoute: 'reports' },
     refs: ['CEL-TASK-ROUTES', 'CEL-WORKER-QUEUES', 'CEL-AUTO-QUEUE'],
-  },
-  {
-    id: 'two-queues-prefetch',
-    name: 'One worker on two queues: double prefetch',
-    watch: 'Both workers run with -Q celery,reports, so each has one consumer per queue on its channel. On RabbitMQ 4.x the prefetch limit applies to each consumer, so each worker can hold 2 x 8 unacked messages (see "unacked deliveries"). A worker with two queues reserves twice what worker_prefetch_multiplier suggests.',
-    cfg: { reportShare: 0.3, publishRate: 1.5, reportRoute: 'reports', workerQueues: 'both' },
-    refs: ['A27', 'RMQ-PREFETCH', 'CEL-PREFETCH', 'CEL-WORKER-QUEUES'],
   },
   {
     id: 'priority',
@@ -503,24 +519,12 @@ const scenarios = [
   {
     id: 'revoke-restart',
     name: 'Revoked tasks run after all workers restart',
-    watch: 'Every task is sent with countdown=30, so the workers hold them in memory, unacked, until their ETA. At t=12s the app revokes every task not yet run: the workers store the ids in memory and will skip those tasks at their ETA. At t=16s both workers are killed (OOM, deploy, node loss): their held tasks go back to the queue, and the restarted processes have empty revoked lists and nobody to sync with, so the revoked tasks run after all. (A revoked task still waiting in the queue is discarded as soon as a worker receives it, so the risk is in tasks a worker already holds.) --statedb does not help after a kill: it is written only at a normal exit. Turn it on, use "Restart in place" on each worker instead, and the revoked ids survive.',
+    watch: 'Every task is sent with countdown=30, so the workers hold them in memory, unacked, until their ETA. At t=12s the app revokes every task not yet run: the workers store the ids in memory and will skip those tasks at their ETA. At t=16s both workers are killed (OOM, deploy, node loss): their held tasks go back to the queue, and the restarted processes have empty revoked lists and nobody to sync with, so the revoked tasks run after all. Had one worker stayed up, a restarted worker would have copied the revoked ids from it at startup (mingle). (A revoked task still waiting in the queue is discarded as soon as a worker receives it, so the risk is in tasks a worker already holds.) --statedb does not help after a kill: it is written only at a normal exit. Turn it on, use "Restart in place" on each worker instead, and the revoked ids survive.',
     cfg: { publishRate: 2, countdown: 30, restartDelay: 3 },
     refs: ['CEL-REVOKE', 'CEL-ETA', 'CEL-MINGLE', 'CEL-STATEDB', 'A31'],
     setup: (sim) => {
       at(sim, 12, () => sim.revoke(notStarted(sim)));
       at(sim, 16, () => sim.workers.forEach((x) => x.kill()));
-    },
-  },
-  {
-    id: 'revoke-mingle',
-    name: 'Revoke, then a new worker joins (mingle)',
-    watch: 'Tasks are sent with countdown=30 and held by worker-1. At t=12s the app revokes them all. At t=16s worker-2 starts: it missed the revoke broadcast, but at startup it asks the running workers for their revoked ids (mingle). At t=20s worker-1 is killed: its held tasks go back to the queue and worker-2 skips them. Kill worker-1 before t=16s and worker-2 has nobody to ask, so the revoked tasks run.',
-    cfg: { publishRate: 2, countdown: 30, workerCount: 1, restartDelay: 30 },
-    refs: ['CEL-REVOKE', 'CEL-ETA', 'CEL-MINGLE', 'A31'],
-    setup: (sim) => {
-      at(sim, 12, () => sim.revoke(notStarted(sim)));
-      at(sim, 16, () => sim.addWorker());
-      at(sim, 20, () => sim.workers[0].kill());
     },
   },
   {
@@ -540,26 +544,107 @@ const scenarios = [
     setup: (sim) => at(sim, 20, () => sim.spike(3, 60)),
   },
   {
-    id: 'spike',
-    name: 'Traffic spike',
-    watch: 'At t=5s traffic jumps x3 for 25s, beyond the capacity of 4 pool processes. The backlog grows in the queue and drains afterwards. Try adding workers during the spike.',
-    refs: ['RMQ-FIFO', 'CEL-PREFETCH'],
-    setup: (sim) => at(sim, 5, () => sim.spike(3, 25)),
+    id: 'prefetch-unlimited',
+    name: 'worker_prefetch_multiplier=0: one worker takes everything',
+    watch: 'worker_prefetch_multiplier is 0, so the worker sets no prefetch limit and the broker delivers every ready message to it. One worker is running when traffic quadruples at t=5s: the backlog moves into its memory as reserved tasks and the queue looks empty. At t=20s two more workers start and get only new messages, because there is nothing left in the queue for them: scaling out does not touch the backlog. A queue-length autoscaler would see an empty queue too. Set the multiplier to 1, press "Apply to all workers", then "Restart all workers": the backlog goes back to the queue and is shared.',
+    cfg: { prefetchMultiplier: 0, workerCount: 1, publishRate: 1.5 },
+    refs: ['CEL-PREFETCH', 'RMQ-PREFETCH', 'CEL-RESERVED', 'RMQ-AUTO-REQUEUE'],
+    setup: (sim) => {
+      at(sim, 5, () => sim.spike(4, 15));
+      at(sim, 20, () => { sim.addWorker(); sim.addWorker(); });
+    },
+  },
+  {
+    id: 'pod-deleted',
+    name: 'Pod deleted while long tasks run (grace period)',
+    watch: 'Workers run as Kubernetes pods with 4 processes each, and 10% of calls are reports that take about 2 minutes. Once worker-1 is running two reports (after t=30s), its pod is deleted, as a deploy or a node drain would do: it gets SIGTERM, which Celery treats as a warm shutdown, and the ReplicaSet starts a replacement. Reports still running when terminationGracePeriodSeconds (30s) ends get SIGKILL. With default early ack they were acked before they started, so they are lost. Raise the grace period above the longest task (Environment), or turn on task_acks_late ("Apply to all workers") so killed tasks run again, then press "Delete pod" in a worker inspector.',
+    cfg: { reportShare: 0.1, reportTime: 120, publishRate: 0.5, concurrency: 4 },
+    refs: ['K8S-TERMINATION', 'K8S-REPLICASET', 'CEL-WARM-SHUTDOWN', 'CEL-KILL', 'CEL-ACK-EARLY', 'CEL-ACK-LATE', 'A32'],
+    setup: (sim) => {
+      const reports = (x) => x.children.filter((ch) => ch.task?.req.msg.job.task === REPORT).length;
+      const poll = sim.engine.every(1, () => {
+        const target = w(sim, 0);
+        if (sim.time < 30 || !target || reports(target) < 2) return;
+        poll.cancel();
+        sim.deletePod(target);
+      });
+    },
+  },
+  {
+    id: 'get-no-worker',
+    name: 'Waiting on results with no worker running',
+    watch: 'Every request calls AsyncResult.get() after apply_async, with no timeout (the default). At t=10s both workers crash and stay down. apply_async still succeeds, the tasks wait in the queue, and their state stays PENDING, which get() cannot tell apart from a slow task. Requests in get() pile up ("in get()" under More), each holding a web thread. Set get(timeout) in an app inspector and press "Apply to all app replicas": new requests then fail with TimeoutError. Add workers to drain the queue and release the waiting requests.',
+    cfg: { resultGet: 'get', restartDelay: 0 },
+    refs: ['CEL-GET', 'CEL-PENDING', 'CEL-STATES'],
+    setup: (sim) => at(sim, 10, () => sim.workers.forEach((x) => x.kill())),
+  },
+  {
+    id: 'production',
+    name: 'High-volume production cluster',
+    watch: 'Six app replicas send about 20 tasks per second, rising and falling with user traffic, plus a beat schedule. Workers are Kubernetes pods (4 processes each) autoscaled on queue length between 8 and 16. The settings are a common hardened setup: task_acks_late with worker_cancel_long_running_tasks_on_connection_loss, autoretry with exponential backoff (max_retries 5), task_retry_on_worker_lost, a 30s hard time limit, confirm_publish, 15s heartbeats, Redis with AOF, get(timeout=30) in requests, and result_expires of 5 minutes, since nobody reads a result after 30s (the 1-day default would keep millions of keys at this rate). Every 5 minutes, starting at t=60s, the same incidents recur: three pods are deleted (a node drain), a worker host is lost, the downstream API degrades for 30s, a worker is partitioned for 20s, Redis restarts, and traffic spikes x1.5 for 40s. Watch the queue absorb each one and drain, and which counters move: retries, requeues, duplicates, get() timeouts. Nothing piles up for good.',
+    cfg: {
+      producerCount: 6, publishRate: 20, reportShare: 0.05, reportTime: 6, beatCount: 1, beatInterval: 30,
+      confirms: true, resultGet: 'get', getTimeout: 30, resultExpires: 300, redisPersistence: 'aof',
+      workerCount: 10, concurrency: 4, acksLate: true, cancelOnConnLoss: true, retryOnWorkerLost: true, hardTimeLimit: 30,
+      onTaskError: 'autoretry', retryBackoff: 2, retryBackoffMax: 60, maxRetries: 5,
+      taskTime: 0.6, taskErrorRate: 0.002, downstreamLatency: 0.15, downstreamErrorRate: 0.005, poisonRate: 0.001, poisonKind: 'oom',
+      heartbeat: 15, terminationGrace: 60,
+      autoscale: true, autoscaleMin: 8, autoscaleMax: 16, autoscaleTarget: 20,
+    },
+    refs: ['CEL-ACK-LATE', 'CEL-CONN-LOSS', 'CEL-AUTORETRY', 'CEL-RETRY-BACKOFF', 'CEL-RETRY-ON-WORKER-LOST', 'CEL-TIME-LIMITS', 'KOMBU-CONFIRM-PUBLISH', 'RMQ-HEARTBEAT', 'REDIS-AOF', 'CEL-GET', 'CEL-RESULT-EXPIRES', 'KEDA-RABBITMQ', 'HPA-BEHAVIOR', 'K8S-TERMINATION', 'K8S-REPLICASET'],
+    setup: (sim) => {
+      let spike = 1;
+      // user traffic: a slow wave between 0.7x and 1.3x, times any spike
+      sim.engine.every(1, () => { sim.rateMultiplier = (1 + 0.3 * Math.sin((2 * Math.PI * sim.time) / 600)) * spike; });
+      const live = () => sim.workers.filter((x) => x.process === 'running' && !x.shutdown);
+      const pick = (i) => live()[i % Math.max(1, live().length)];
+      const cycle = () => {
+        for (let i = 0; i < 3; i++) at(sim, i * 20, () => pick(i) && sim.deletePod(pick(i)));
+        at(sim, 70, () => pick(1)?.crashHost());
+        at(sim, 100, () => { sim.cfg.downstreamErrorRate = 0.25; sim.cfg.downstreamLatency = 0.8; sim.engine.log('error', 'Downstream API degraded'); });
+        at(sim, 130, () => { sim.cfg.downstreamErrorRate = 0.005; sim.cfg.downstreamLatency = 0.15; sim.engine.log('info', 'Downstream API healthy'); });
+        let cut = null;
+        at(sim, 150, () => { cut = pick(2); cut?.setPartitioned(true); });
+        at(sim, 170, () => cut?.partitioned && cut.setPartitioned(false));
+        at(sim, 200, () => sim.redis.crash());
+        at(sim, 205, () => sim.redis.start());
+        at(sim, 240, () => { spike = 1.5; sim.engine.log('warn', 'Traffic x1.5 for 40s'); });
+        at(sim, 280, () => { spike = 1; sim.engine.log('info', 'Traffic back to normal'); });
+      };
+      at(sim, 60, cycle);
+      at(sim, 60, () => sim.engine.every(300, cycle));
+    },
   },
 ];
+
+// The scenario list, grouped by topic for the picker.
+const GROUPS = [
+  ['Basics', ['steady']],
+  ['Production', ['production']],
+  ['Worker failures', ['kill-early', 'kill-late', 'oom', 'oom-loop', 'retry-worker-lost', 'time-limit', 'shutdown', 'host-lost', 'partition']],
+  ['Prefetch and routing', ['hol', 'prefetch-unlimited', 'shared-queue', 'split-queues', 'unconsumed-queue', 'priority']],
+  ['Broker and publishing', ['broker-crash', 'broker-crash-confirms', 'broker-crash-transient', 'producer-partition', 'producer-partition-confirms']],
+  ['Queue policies', ['max-length', 'ttl', 'reject']],
+  ['Retries and scheduling', ['retry-storm', 'retry-backoff', 'eta-hoarding', 'expires', 'beat-duplicate']],
+  ['Results', ['results', 'result-expired', 'get-no-worker', 'redis-crash', 'redis-down-long', 'redis-partition']],
+  ['Operations', ['revoke-restart', 'pod-deleted', 'autoscale']],
+];
+const scenarios = GROUPS.flatMap(([group, ids]) => ids.map((id) => ({ ...allScenarios.find((sc) => sc.id === id), group })));
+if (scenarios.length !== allScenarios.length) throw new Error('every scenario must be in exactly one group');
 
 // Left panel: what exists, and the environment. Everything else is in the component's inspector.
 const knobs = [
   { group: 'Components' },
   { label: 'App (producer) replicas', min: 0, max: 6, step: 1, get: (s) => s.producers.length, set: (s, v) => s.setProducerCount(v) },
   { label: 'celery beat processes', min: 0, max: 2, step: 1, ref: 'CEL-BEAT', get: (s) => s.beats.length, set: (s, v) => s.setBeatCount(v) },
-  { label: 'Workers', min: 0, max: 8, step: 1, get: (s) => s.workers.filter((x) => !x.shutdown).length, set: (s, v) => s.setWorkerCount(v) },
+  { label: 'Workers', min: 0, max: 16, step: 1, get: (s) => s.workers.filter((x) => !x.shutdown).length, set: (s, v) => s.setWorkerCount(v) },
   { label: 'KEDA autoscaling on queue length', bool: true, ref: 'KEDA-SCALEDOBJECT', get: (s) => !!s.autoscaler, set: (s, v) => s.setAutoscale(v) },
   { group: 'Environment' },
   { key: 'publishRate', label: 'Incoming apply_async calls per second (split across app replicas)', min: 0, max: 20, step: 0.5 },
   { key: 'latency', label: 'Network latency (s)', min: 0.1, max: 2, step: 0.05, ref: 'A5' },
   { key: 'redisLatency', label: 'Network latency to Redis (s)', min: 0.01, max: 2, step: 0.01, ref: 'A5' },
   { key: 'restartDelay', label: 'Supervisor restart delay (s, 0 = never)', min: 0, max: 60, step: 1 },
+  { key: 'terminationGrace', label: 'Worker pods: terminationGracePeriodSeconds', min: 5, max: 120, step: 5, fmt: (v) => `${v}s`, ref: 'K8S-TERMINATION' },
 ];
 
 // Celery app config used when calling tasks: each app replica has its own (PRODUCER_SETTINGS).
@@ -641,7 +726,7 @@ const resultSettings = [
   { key: 'trackStarted', label: 'task_track_started', bool: true, ref: 'CEL-TRACK-STARTED' },
   { key: 'ignoreResult', label: 'task_ignore_result', bool: true, ref: 'CEL-IGNORE-RESULT' },
   { key: 'storeErrorsEvenIfIgnored', label: 'task_store_errors_even_if_ignored', bool: true, ref: 'CEL-IGNORE-RESULT' },
-  { key: 'resultExpires', label: 'result_expires', options: [[86400, '1 day (default)'], [3600, '1 hour'], [60, '60 s'], [20, '20 s'], [0, '0 (never)']], num: true, ref: 'CEL-RESULT-EXPIRES' },
+  { key: 'resultExpires', label: 'result_expires', options: [[86400, '1 day (default)'], [3600, '1 hour'], [300, '5 min'], [60, '60 s'], [20, '20 s'], [0, '0 (never)']], num: true, ref: 'CEL-RESULT-EXPIRES' },
   { key: 'redisSocketTimeout', label: 'redis_socket_timeout (s)', min: 1, max: 120, step: 1, ref: 'CEL-REDIS-TIMEOUTS' },
 ];
 
@@ -681,7 +766,6 @@ const autoscalerSettings = [
   scalerKnob('minReplicaCount', 'minReplicas', 'autoscaleMin', { min: 1, max: 8, step: 1, ref: 'KEDA-SCALEDOBJECT' }),
   scalerKnob('maxReplicaCount', 'maxReplicas', 'autoscaleMax', { min: 1, max: 16, step: 1, ref: 'KEDA-SCALEDOBJECT' }),
   scalerKnob('Scale-down stabilization (s)', 'downWindow', 'scaleDownWindow', { min: 0, max: 300, step: 15, fmt: (v) => `${v}s`, ref: 'HPA-BEHAVIOR' }),
-  scalerKnob('terminationGracePeriodSeconds', 'grace', 'terminationGrace', { min: 5, max: 120, step: 5, fmt: (v) => `${v}s`, ref: 'K8S-TERMINATION' }),
 ];
 
 const downstreamSettings = [
@@ -915,6 +999,7 @@ const inspect = {
         ['Restart all workers (apply settings)', () => sim.restartAllWorkers(), 'Lifecycle'],
         ['Restart in place', () => wk.warmShutdown({ restart: true }), 'Lifecycle'],
         ['Warm shutdown (TERM)', () => wk.warmShutdown(), 'Lifecycle'],
+        ['Delete pod (TERM, KILL after grace)', () => sim.deletePod(wk), 'Lifecycle'],
         ['Cold shutdown (QUIT)', () => wk.coldShutdown(), 'Lifecycle'],
         ['kill -9', () => wk.kill(), 'Faults'],
         ['Host lost', () => wk.crashHost(), 'Faults'],
@@ -929,7 +1014,7 @@ const inspect = {
     const t = ch.task;
     return {
       title: `${wk.name} · pool process ${ch.pid}`,
-      explain: 'A prefork child process. It runs one task at a time, then writes the task state to the result backend over its own Redis connection and waits for the reply before taking the next task. If it is killed (OOM killer, hard time limit, SIGKILL) the worker replaces it. The task gets WorkerLostError and its message is acked unless task_reject_on_worker_lost is set.',
+      explain: 'A prefork child process. It runs one task at a time, then writes the task state to the result backend over its own Redis connection and waits for the reply before taking the next task. If it is killed (OOM killer, SIGKILL) the worker replaces it, and the task gets WorkerLostError: its message is acked unless task_reject_on_worker_lost or task_retry_on_worker_lost is set. A hard time limit also kills it; that task fails with TimeLimitExceeded.',
       refs: ['CEL-WORKER-LOST', 'CEL-TIME-LIMITS', 'CEL-MAX-TASKS-PER-CHILD', 'A6', 'A8', 'A21', 'A22', 'A23'],
       rows: [
         ['State', t?.phase === 'storing' ? `writing ${t.storing} to Redis` : ch.state],
@@ -947,7 +1032,7 @@ const inspect = {
     if (!wk) return null;
     return {
       title: `${wk.name} · reserved and ETA tasks`,
-      explain: 'Messages the broker has delivered (prefetched) that wait in the worker\'s main process. Reserved tasks wait for a free pool process. ETA tasks (countdown or a retry) wait for their time; each one raises the prefetch count by one so the worker keeps receiving other work. All are unacked at the broker, so if this worker dies they are redelivered elsewhere. Open question: the sim applies a raised prefetch to the worker\'s existing consumers; RabbitMQ may apply a per-consumer basic.qos only to consumers created after it (see A27).',
+      explain: 'Messages the broker has delivered (prefetched) that wait in the worker\'s main process. Reserved tasks wait for a free pool process. ETA tasks (countdown or a retry) wait for their time; each one raises the prefetch count by one so the worker keeps receiving other work. All are unacked at the broker, so if this worker dies they are redelivered elsewhere. The raised prefetch is applied to the worker\'s existing consumers; RabbitMQ documents a per-consumer basic.qos only for consumers created after it (A27).',
       refs: ['CEL-RESERVED', 'CEL-PREFETCH', 'CEL-ETA', 'CEL-ETA-PREFETCH', 'CEL-ETA-LIMIT', 'RMQ-AUTO-REQUEUE', 'A3', 'A18', 'A27'],
       rows: [
         ['Reserved', wk.reserved.length],

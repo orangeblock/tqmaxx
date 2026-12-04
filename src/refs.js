@@ -83,6 +83,7 @@ export const REFS = {
   'HPA-SYNC': { title: 'HPA control loop runs every 15 s', url: 'https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/#how-does-a-horizontalpodautoscaler-work' },
   'HPA-ALGORITHM': { title: 'desired = ceil(metric / target), 10% tolerance', url: 'https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/#algorithm-details' },
   'HPA-BEHAVIOR': { title: 'Default scale-up and scale-down behavior (300 s window)', url: 'https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/#default-behavior' },
+  'K8S-REPLICASET': { title: 'A ReplicaSet replaces deleted pods', url: 'https://kubernetes.io/docs/concepts/workloads/controllers/replicaset/' },
   'K8S-TERMINATION': { title: 'Pod deletion: SIGTERM, then SIGKILL after 30 s', url: 'https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#pod-termination' },
   'CEL-REJECT': { title: 'raise Reject: basic.reject with acks_late; FAILURE stored', url: `${CEL}/tasks.html#reject` },
   A11: { title: 'Assumption: producer connections have no heartbeats', assumption: true },

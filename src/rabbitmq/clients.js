@@ -1,6 +1,5 @@
-// Plain AMQP 0-9-1 publisher and consumer apps. The publisher stands in for the Celery
-// producer until phase 3. The consumer is no longer in the stack (phase 2 replaced it with
-// the Celery worker); tests use it to exercise raw AMQP semantics such as auto-ack.
+// Plain AMQP 0-9-1 publisher and consumer apps. Tests use them to exercise raw broker
+// semantics, such as auto-ack, without Celery on top.
 
 import { AmqpClient } from '../amqp/client.js';
 

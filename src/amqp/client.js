@@ -38,7 +38,7 @@ export class AmqpClient {
     this.restartAt = null;
     this.engine.onTick(() => {
       if (this.conn) tickHeartbeat(this.engine, this.conn, 'client', heartbeatOf(this.conn, this.sim.cfg));
-    });
+    }, this);
   }
 
   get connected() {

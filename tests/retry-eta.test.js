@@ -1,4 +1,4 @@
-// Phase 4: Task.retry, autoretry with backoff, ETA/countdown, expires, retry on worker lost.
+// Task.retry, autoretry with backoff, ETA/countdown, expires, retry on worker lost.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';

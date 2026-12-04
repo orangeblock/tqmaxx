@@ -42,7 +42,7 @@ export class CeleryProducer extends AmqpClient {
     this.stats.calls = 0;
     this.results = new ResultConsumer(this);
     this.acc = sim.engine.random();
-    this.engine.onTick((dt) => this.tick(dt));
+    this.engine.onTick((dt) => this.tick(dt), this);
   }
 
   get pool() {

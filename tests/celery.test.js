@@ -1,4 +1,4 @@
-// Celery worker rules from docs/semantics.md (phase 2). Test names start with the rule ID.
+// Celery worker rules. Test names start with the rule ID.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';

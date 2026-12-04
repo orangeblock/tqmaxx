@@ -1,4 +1,4 @@
-// One test per documented rule in docs/semantics.md. Test names start with the rule ID.
+// RabbitMQ rules. Test names start with the rule ID.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';

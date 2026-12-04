@@ -1,4 +1,4 @@
-// Phase 6: exchanges, task routing, worker -Q, priorities, max length, TTL, dead lettering.
+// Exchanges, task routing, worker -Q, priorities, max length, TTL, dead lettering.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';

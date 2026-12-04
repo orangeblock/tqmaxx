@@ -18,8 +18,6 @@ export class Autoscaler {
     this.syncPeriod = 15; // ref: HPA-SYNC
     this.downWindow = c.scaleDownWindow; // ref: HPA-BEHAVIOR (default 300 s)
     this.podStartDelay = c.podStartDelay; // ref: A32
-    this.grace = c.terminationGrace; // ref: K8S-TERMINATION (default 30 s)
-    this.starting = 0;
     this.recs = [];
     this.metric = 0;
     this.desired = this.replicas;
@@ -33,6 +31,11 @@ export class Autoscaler {
     this.timer.cancel();
   }
 
+  // terminationGracePeriodSeconds of the worker pods (an environment setting). ref: K8S-TERMINATION
+  get grace() {
+    return this.sim.cfg.terminationGrace;
+  }
+
   get countUnacked() {
     return this.protocol === 'http';
   }
@@ -40,6 +43,10 @@ export class Autoscaler {
   // Pods running (not terminating) plus pods still starting.
   get replicas() {
     return this.sim.workers.filter((w) => !w.shutdown && !w.removed).length + this.starting;
+  }
+
+  get starting() {
+    return this.sim.podsStarting;
   }
 
   measure() {
@@ -88,30 +95,13 @@ export class Autoscaler {
   // New pods need time to be scheduled and start before the worker connects. ref: A32
   scaleUp(n) {
     this.stats.up += n;
-    this.starting += n;
-    for (let i = 0; i < n; i++) {
-      this.engine.after(this.podStartDelay, () => {
-        this.starting--;
-        this.sim.addWorker();
-      });
-    }
+    for (let i = 0; i < n; i++) this.sim.startPod();
   }
 
-  // Pod deletion: SIGTERM (Celery's warm shutdown), then SIGKILL when the grace period ends.
-  // The newest pods go first. ref: K8S-TERMINATION, CEL-WARM-SHUTDOWN, A32
+  // The newest pods go first. ref: A32
   scaleDown(n) {
     this.stats.down += n;
     const pods = this.sim.workers.filter((w) => !w.shutdown && !w.removed).slice(-n);
-    for (const w of pods) {
-      w.warmShutdown();
-      this.engine.after(this.grace, () => {
-        if (w.removed || w.process !== 'running') return;
-        this.stats.killed++;
-        this.engine.log('error', `autoscaler: ${w.name} still busy after the ${this.grace}s grace period, SIGKILL`);
-        w.removed = true;
-        w.kill();
-        this.sim.removeWorker(w);
-      });
-    }
+    for (const w of pods) this.sim.terminatePod(w, () => this.stats.killed++);
   }
 }
