@@ -101,23 +101,17 @@ export class UI {
 
   stackLoaded() {
     const st = this.stack;
-    const el = $('#scenarios');
-    el.innerHTML = '';
-    for (const sc of st.scenarios) {
-      const b = document.createElement('button');
-      b.className = 'scenario';
-      b.textContent = sc.name;
-      b.dataset.id = sc.id;
-      b.onclick = () => this.app.loadScenario(sc);
-      el.appendChild(b);
-    }
+    const select = document.createElement('select');
+    select.innerHTML = st.scenarios.map((sc) => `<option value="${sc.id}">${esc(sc.name)}</option>`).join('');
+    select.onchange = () => this.app.loadScenario(st.scenarios.find((sc) => sc.id === select.value));
+    $('#scenarios').replaceChildren(select);
     this.buildKnobs();
     this.buildCharts();
   }
 
   scenarioLoaded(sc) {
-    document.querySelectorAll('.scenario').forEach((b) => b.classList.toggle('on', b.dataset.id === sc.id));
-    $('#watch').innerHTML = `<h3>${esc(sc.name)}</h3><p>${esc(sc.watch)}</p>${refLinks(sc.refs)}`;
+    $('#scenarios select').value = sc.id;
+    $('#watch').innerHTML = `<p>${esc(sc.watch)}</p>${refLinks(sc.refs)}`;
     $('#log').innerHTML = '';
     this.syncKnobs();
     this.select(null);
